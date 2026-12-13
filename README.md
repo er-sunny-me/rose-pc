@@ -371,3 +371,8 @@ On startup, Rose creates `Rose_AI_Workspace` on your Windows Desktop:
 - Rose runs **locally on your Windows PC** — `.env` keys, DPAPI vault credentials, and SQLite memory stay on your machine.
 - If `app.py` says Rose is already running, it opens your existing dashboard instead of starting a duplicate instance.
 - See [docs/upgrade.md](docs/upgrade.md) for the historical development log and [docs/EXECUTION.md](docs/EXECUTION.md) for detailed LangGraph execution configuration.
+
+## License
+
+GPLv3 — use it, change it, share it, but keep your version open source
+under the same license. See [LICENSE](LICENSE).
