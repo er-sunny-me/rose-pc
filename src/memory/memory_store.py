@@ -604,7 +604,9 @@ class MemoryVectorStore:
                 CREATE TABLE IF NOT EXISTS task_runs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
                     state TEXT NOT NULL, started_at INTEGER NOT NULL, summary TEXT NOT NULL DEFAULT '',
-                    steps TEXT NOT NULL DEFAULT '[]'
+                    steps TEXT NOT NULL DEFAULT '[]',
+                    prompt TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL DEFAULT '',
+                    resume_count INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS multi_agent_runs (
                     run_id TEXT PRIMARY KEY,
@@ -688,6 +690,20 @@ class MemoryVectorStore:
                 "UPDATE memories SET last_accessed_at = updated_at "
                 "WHERE last_accessed_at IS NULL"
             )
+            # Restart task-resume (15 Dec 2026): pre-existing DBs gain
+            # the full prompt/provider/resume columns so a task that
+            # was running across an update restart can be resumed
+            # instead of silently forgotten. Old rows keep ''/0 and
+            # fall back to their title.
+            for col, ddl in (
+                ("prompt", "TEXT NOT NULL DEFAULT ''"),
+                ("provider", "TEXT NOT NULL DEFAULT ''"),
+                ("resume_count", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                try:
+                    conn.execute(f"ALTER TABLE task_runs ADD COLUMN {col} {ddl}")
+                except sqlite3.OperationalError:
+                    pass
             # Safe additive upgrade: backup existing DB once before first intelligence migration
             try:
                 has_mig = conn.execute(
@@ -699,11 +715,24 @@ class MemoryVectorStore:
                 pass
             ensure_intelligence_schema(conn)
 
-    def create_task(self, title: str) -> int:
+    def create_task(
+        self,
+        title: str,
+        prompt: str = "",
+        provider: str = "",
+        resume_count: int = 0,
+    ) -> int:
         with self._lock, self._connect() as conn:
             task_id = conn.execute(
-                "INSERT INTO task_runs(title,state,started_at) VALUES (?, 'queued', ?)",
-                (title[:160], int(time.time() * 1000)),
+                "INSERT INTO task_runs(title,state,started_at,prompt,provider,resume_count)"
+                " VALUES (?, 'queued', ?, ?, ?, ?)",
+                (
+                    title[:160],
+                    int(time.time() * 1000),
+                    (prompt or title)[:8000],
+                    str(provider or "")[:64],
+                    max(0, int(resume_count or 0)),
+                ),
             ).lastrowid
             conn.execute("""DELETE FROM task_runs WHERE state NOT IN ('queued','running')
                             AND id NOT IN (SELECT id FROM task_runs ORDER BY id DESC LIMIT 50)""")
@@ -751,6 +780,48 @@ class MemoryVectorStore:
             conn.execute("""UPDATE task_runs SET state='interrupted',
                          summary='Backend restarted before the task finished.'
                          WHERE state IN ('queued','running')""")
+
+    def claim_unfinished_tasks(
+        self,
+        max_age_seconds: float = 6 * 3600,
+        max_resumes: int = 2,
+        limit: int = 3,
+    ):
+        """Atomically claim tasks left queued/running by a dead process.
+
+        Returns ``(resumable, dropped)``. Recent tasks under the resume
+        cap are resumable; older / over-resumed / overflow tasks are
+        dropped. Either way every claimed row is marked interrupted in
+        the same transaction, so a second startup can never claim (and
+        re-run) the same task twice. The caller resumes resumable ones
+        as fresh tasks with ``resume_count + 1`` and tells the user
+        about dropped ones — nothing vanishes silently (15 Dec 2026:
+        update restart ate a running task, no reply ever came).
+        """
+        now_ms = int(time.time() * 1000)
+        cutoff_ms = now_ms - int(max_age_seconds * 1000)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM task_runs WHERE state IN ('queued','running')"
+                " ORDER BY id ASC"
+            ).fetchall()
+            resumable, dropped = [], []
+            for row in rows:
+                item = {**dict(row), "steps": json.loads(row["steps"] or "[]")}
+                if not item.get("prompt"):
+                    item["prompt"] = item.get("title") or ""
+                fresh = int(row["started_at"] or 0) >= cutoff_ms
+                under_cap = int(row["resume_count"] or 0) < max_resumes
+                if fresh and under_cap and len(resumable) < limit:
+                    resumable.append(item)
+                else:
+                    dropped.append(item)
+            conn.execute(
+                """UPDATE task_runs SET state='interrupted',
+                   summary='Backend restarted before the task finished.'
+                   WHERE state IN ('queued','running')"""
+            )
+        return resumable, dropped
 
     def clear_finished_tasks(self):
         with self._lock, self._connect() as conn:

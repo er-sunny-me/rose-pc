@@ -1133,7 +1133,7 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "self_update",
-        "description": "Update Rose herself to the latest code from GitHub. action='version' reports the exact commit running right now (instant, offline). action='check' reports how many commits behind origin/main this install is (no changes made). action='update' fast-forward pulls, reinstalls Python dependencies if requirements.txt changed, then restarts Rose automatically — tell the user BEFORE calling update that Rose will restart and be back in a few seconds. Refuses if local files were modified, so nothing is ever overwritten.",
+        "description": "Update Rose herself to the latest code from GitHub. action='version' reports the exact commit running right now (instant, offline). action='check' reports how many commits behind origin/main this install is (no changes made). action='update' fast-forward pulls, reinstalls Python dependencies if requirements.txt changed, then restarts Rose automatically — tell the user BEFORE calling update that Rose will restart, be back in a few seconds, and automatically resume any task that was running. Refuses if local files were modified, so nothing is ever overwritten.",
         "parameters": {
             "type": "OBJECT",
             "properties": {

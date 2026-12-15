@@ -546,6 +546,11 @@ class RosePcBackend:
         self._text_history: List[Dict[str, str]] = []
         self._pending_tasks = deque()
         self._task_cancel = None
+        # Dashboard text sent into a live voice session, recorded as a
+        # resumable task so an update restart mid-turn resumes it
+        # instead of forgetting it (15 Dec 2026). Cleared on
+        # turn-complete.
+        self._live_task_id: Optional[int] = None
         self._new_voice_request()
         self._session_thread: Optional[threading.Thread] = None
         self._stop_after_turn = False
@@ -1687,6 +1692,12 @@ class RosePcBackend:
             nonlocal receiving_input
             receiving_input = False
             self._reset_stream_logs()
+            if self._live_task_id is not None:
+                self.memory_store.update_task(
+                    self._live_task_id, "answered", "Live turn completed."
+                )
+                self._live_task_id = None
+                self._publish_tasks()
             if self._stop_after_turn:
                 self._stop_after_turn = False
                 if self._stop_timer:
@@ -2139,7 +2150,10 @@ class RosePcBackend:
     def start_background_workers(self) -> None:
         from src.execution.service import Service
         self.execution = Service(self)
-        self.memory_store.interrupt_unfinished_tasks()
+        # A task running across an update restart must resume (or be
+        # reported), never silently vanish (15 Dec 2026). Delayed a
+        # few seconds so voice auto-resume / providers settle first.
+        threading.Timer(6.0, self._resume_interrupted_tasks).start()
         self.cron_scheduler.start()
         self._start_global_hotkey()
         threading.Thread(target=self._amplitude_loop, daemon=True, name="RoseAmpLoop").start()
@@ -2205,6 +2219,99 @@ class RosePcBackend:
         # Voice was on when the last process died (e.g. update restart)?
         # Bring it back without waiting for a button press.
         self._maybe_auto_resume_voice()
+
+    def _resume_interrupted_tasks(self) -> None:
+        """Resume work a restart interrupted; report what cannot resume.
+
+        Claim is atomic in the store, so this runs each task at most
+        once per restart and the resume cap stops restart loops.
+        """
+        try:
+            resumable, dropped = self.memory_store.claim_unfinished_tasks()
+        except Exception:
+            logger.exception("Interrupted-task claim failed")
+            return
+        for item in dropped:
+            msg = (
+                "Restart ke kaaran ye kaam ruk gaya aur khud aage nahi "
+                f"badha: {str(item.get('title') or '')[:120]} — "
+                "chaho to phir se bolo, main kar dungi."
+            )
+            self._append_log("System", msg, kind="system")
+            self._broadcast({"type": "toast", "level": "warn", "message": msg})
+        for item in resumable:
+            self._resume_one_task(item)
+        if resumable or dropped:
+            self._publish_tasks()
+
+    def _resume_one_task(self, item: Dict[str, Any]) -> None:
+        prompt = str(item.get("prompt") or item.get("title") or "").strip()
+        if not prompt:
+            return
+        steps = item.get("steps") or []
+        done = ", ".join(
+            f"{s.get('tool')} ({s.get('outcome')})"
+            for s in steps[-12:]
+            if isinstance(s, dict) and s.get("tool")
+        )
+        resume_prompt = (
+            "[Restart resume] Rose update/restart ke kaaran beech me ruk "
+            "gayi thi. Ye kaam chal raha tha aur jawab nahi gaya tha. "
+            "Wahi kaam yahin se aage badhao, user ko pehle ek line me "
+            "batao ki restart ke baad kaam phir shuru kar rahi ho, aur "
+            "jo step ho chuke hain unhe bina wajah dohrao mat.\n"
+            f"Original kaam: {prompt}\n"
+            + (f"Restart se pehle ho chuke steps: {done}\n" if done else "")
+        )
+        resume_count = int(item.get("resume_count") or 0) + 1
+        self._append_log(
+            "System",
+            f"Restart se pehle wala kaam phir shuru kar rahi hu: {prompt[:120]}",
+            kind="system",
+        )
+        provider = str(item.get("provider") or "")
+        try:
+            if provider == "gemini_live" and self.live_client.is_connected:
+                task_id = self.memory_store.create_task(
+                    prompt, prompt=resume_prompt,
+                    provider="gemini_live", resume_count=resume_count,
+                )
+                self.memory_store.update_task(task_id, "running")
+                self._live_task_id = task_id
+                self._publish_tasks()
+                self.live_client.send_text_prompt_threadsafe(resume_prompt)
+                return
+            text_provider = normalize_text_provider(provider)
+            if text_provider:
+                res = self._run_text_task(
+                    resume_prompt, text_provider,
+                    resume_count=resume_count, log_user=False,
+                )
+            elif provider and provider != "gemini_live":
+                res = self._run_provider_chat_task(
+                    resume_prompt, provider,
+                    resume_count=resume_count, log_user=False,
+                )
+            else:
+                # Live task but voice is off now: route through the
+                # normal chat path so the work still finishes.
+                res = self.send_text(resume_prompt)
+            if not res.get("ok"):
+                msg = (
+                    "Restart wala kaam phir shuru nahi ho paya "
+                    f"({res.get('error')}). Kaam tha: {prompt[:120]}"
+                )
+                self._append_log("System", msg, kind="error")
+                self._broadcast(
+                    {"type": "toast", "level": "warn", "message": msg}
+                )
+        except Exception as exc:
+            self._append_log(
+                "System",
+                f"Restart wala kaam phir shuru nahi ho paya ({exc}). "
+                f"Kaam tha: {prompt[:120]}",
+                kind="error",
+            )
 
     def _emit_vision_frame(self, b64: str) -> None:
         if not b64:
@@ -3539,8 +3646,16 @@ class RosePcBackend:
         if self.live_client.is_connected:
             self._new_voice_request()
             self._append_log("You", clean, kind="chat")
+            # Record before sending: if Rose updates/restarts mid-turn,
+            # startup resume picks this up instead of forgetting it.
+            task_id = self.memory_store.create_task(
+                clean, prompt=clean, provider="gemini_live"
+            )
+            self.memory_store.update_task(task_id, "running")
+            self._live_task_id = task_id
+            self._publish_tasks()
             self.live_client.send_text_prompt_threadsafe(clean)
-            return {"ok": True, "mode": "gemini_live"}
+            return {"ok": True, "mode": "gemini_live", "id": task_id}
         if self.state == "connecting":
             return {"ok": False, "error": "Wait for the live session to connect before sending text."}
         # OpenClaw session.reset (Run 77): a stale text session rolls
@@ -3572,14 +3687,21 @@ class RosePcBackend:
             return {"ok": False, "error": "Enable Mercury or choose another Non-Voice provider (Gemini, OpenAI, OpenRouter, Custom, OpenCode CLI, Codex Auth) in Settings → Model & API."}
         return self._run_inception_task(clean)
 
-    def _run_provider_chat_task(self, text: str, provider_key: str) -> Dict[str, Any]:
+    def _run_provider_chat_task(
+        self, text: str, provider_key: str,
+        resume_count: int = 0, log_user: bool = True,
+    ) -> Dict[str, Any]:
         self._refresh_env_settings()
         pref = "gemini" if provider_key == "gemini_flash" else provider_key
         with self._lock:
             if self._audio_owner is not None:
                 return {"ok": False, "error": "A voice session owns the desktop."}
-            task_id = self.memory_store.create_task(text)
-            self._append_log("You", text, kind="chat")
+            task_id = self.memory_store.create_task(
+                text, prompt=text, provider=provider_key,
+                resume_count=resume_count,
+            )
+            if log_user:
+                self._append_log("You", text, kind="chat")
             self._publish_tasks()
             self._set_state("acting", f"Running via {provider_key}...")
 
@@ -3639,14 +3761,18 @@ class RosePcBackend:
     def _run_inception_task(self, text: str) -> Dict[str, Any]:
         return self._run_text_task(text, "mercury")
 
-    def _run_text_task(self, text: str, provider_id: str) -> Dict[str, Any]:
+    def _run_text_task(
+        self, text: str, provider_id: str,
+        resume_count: int = 0, log_user: bool = True,
+    ) -> Dict[str, Any]:
         """Queued non-voice task on a generic-route provider (Mercury by
         default; Gemini text / OpenAI / OpenRouter / custom when chosen).
         Same queue, cancel, tool tracking and history for every provider;
         a provider failure falls back inside _run_text_brain with a
         visible notice."""
         self._refresh_env_settings()
-        self._append_log("You", text, kind="chat")
+        if log_user:
+            self._append_log("You", text, kind="chat")
         provider_id = normalize_text_provider(provider_id) or "mercury"
         display = (
             "Mercury" if provider_id == "mercury"
@@ -3668,7 +3794,10 @@ class RosePcBackend:
                 return {"ok": False, "error": "Task is stopping. Try again when idle."}
             if len(self._pending_tasks) >= 8:
                 return {"ok": False, "error": "Task queue is full."}
-            task_id = self.memory_store.create_task(text)
+            task_id = self.memory_store.create_task(
+                text, prompt=text, provider=provider_id,
+                resume_count=resume_count,
+            )
             if self._task_cancel is not None:
                 self._pending_tasks.append((task_id, text, provider_id))
                 self._publish_tasks()
@@ -5321,6 +5450,9 @@ def make_http_handler(backend: RosePcBackend):
             self._send_json(404, {"ok": False, "error": "Not found"})
 
         def _serve_static(self, req_path: str) -> None:
+            if req_path == "/api" or req_path.startswith("/api/"):
+                self._send_json(404, {"ok": False, "error": "Not found"})
+                return
             if not os.path.isdir(WEB_DIST_DIR):
                 msg = (
                     b"<h1>Rose Web UI not built yet</h1>"
