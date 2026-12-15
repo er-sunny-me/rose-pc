@@ -495,6 +495,7 @@ async function runDomSnapshot(tabId, interactive = true) {
             label: it.desc.label,
             role: it.desc.role,
             tag: it.desc.tag,
+            href: it.desc.href || "",
           };
           refs[`@${refKey}`] = {
             role: it.desc.role,
@@ -731,10 +732,9 @@ async function handleCommand(command, args) {
           const T = window.__roseTargeting;
           if (!T) return { ok: false, verified: false, doNotClaimDone: true, error: "Targeting engine failed to inject." };
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-          const items = T.collectElements(document, window);
-          const byDesc = new Map(items.map((it) => [it.desc, it.el]));
+          const attempts = [];
           const describeCands = (cands) =>
-            cands.map((c) => ({
+            (cands || []).map((c) => ({
               label: c.desc.label.slice(0, 80),
               role: c.desc.role,
               tag: c.desc.tag,
@@ -743,111 +743,115 @@ async function handleCommand(command, args) {
               frame: c.desc.frame || undefined,
             }));
 
-          let el = null;
-          let resolvedVia = "";
-          let nextCandidate = null;
-          const ref = rawTarget.startsWith("@") ? rawTarget.slice(1) : rawTarget;
-          if (/^e\d+$/i.test(ref)) {
-            const stored = (window.__roseRefs || {})[ref.toLowerCase()];
-            const found = document.querySelector(`[data-rose-ref='${ref.toLowerCase()}']`);
-            if (found && stored) {
-              const nowDesc = T.describeElement(found, window, "");
-              if (nowDesc.fingerprint === stored.fingerprint) {
-                el = found;
-                resolvedVia = "ref";
-              } else {
-                // Stale ref: a different element now sits at this ref.
-                // Re-resolve by the stored label instead of clicking blind.
-                const re = T.resolveTarget(stored.label, items.map((i) => i.desc));
-                if (re.status === "ok") {
-                  el = byDesc.get(re.best.desc);
-                  resolvedVia = "stale-ref-reresolved";
+          // Resolve against a FRESH collect every time. On stale/missing,
+          // wait briefly (page may still be rendering) and re-collect once
+          // more before giving up — the old code failed on first miss.
+          async function resolveFresh() {
+            for (let round = 0; round < 2; round++) {
+              const items = T.collectElements(document, window);
+              const byDesc = new Map(items.map((it) => [it.desc, it.el]));
+              const descs = items.map((i) => i.desc);
+              let el = null, resolvedVia = "", nextCandidate = null, failure = null;
+              const ref = rawTarget.startsWith("@") ? rawTarget.slice(1) : rawTarget;
+              if (/^e\d+$/i.test(ref)) {
+                const stored = (window.__roseRefs || {})[ref.toLowerCase()];
+                const found = document.querySelector(`[data-rose-ref='${ref.toLowerCase()}']`);
+                if (found && stored) {
+                  const nowDesc = T.describeElement(found, window, "");
+                  if (nowDesc.fingerprint === stored.fingerprint) {
+                    el = found; resolvedVia = "ref";
+                  } else {
+                    const re = T.reresolveStale(stored, descs);
+                    if (re.status === "ok") { el = byDesc.get(re.best.desc); resolvedVia = "stale-ref-" + re.via; }
+                    else failure = { staleRef: true, candidates: describeCands(re.candidates),
+                      error: `Ref '${rawTarget}' is stale and '${stored.label}' could not be uniquely re-found.` };
+                  }
+                } else if (found && !stored) {
+                  el = found; resolvedVia = "ref-unverified";
+                } else if (stored) {
+                  const re = T.reresolveStale(stored, descs);
+                  if (re.status === "ok") { el = byDesc.get(re.best.desc); resolvedVia = "ref-gone-" + re.via; }
+                  else failure = { staleRef: true, candidates: describeCands(re.candidates),
+                    error: `Ref '${rawTarget}' is gone and '${stored.label}' could not be uniquely re-found.` };
                 } else {
-                  return {
-                    ok: false, verified: false, doNotClaimDone: true, staleRef: true,
-                    error: `Ref '${rawTarget}' is stale (page changed since snapshot) and '${stored.label}' could not be uniquely re-found. Take a fresh browser_snapshot.`,
-                    candidates: describeCands(re.candidates),
-                  };
+                  failure = { staleRef: true, error: `Ref '${rawTarget}' not found.` };
                 }
               }
-            } else if (found && !stored) {
-              el = found;
-              resolvedVia = "ref-unverified";
-            } else if (stored) {
-              const re = T.resolveTarget(stored.label, items.map((i) => i.desc));
-              if (re.status === "ok") {
-                el = byDesc.get(re.best.desc);
-                resolvedVia = "ref-gone-reresolved";
+              if (!el && !failure && /^[#.\[>:]/.test(rawTarget)) {
+                try { el = document.querySelector(rawTarget); } catch (_e) {}
+                if (el) resolvedVia = "selector";
               }
+              if (!el && !failure) {
+                const res = T.resolveTarget(rawTarget, descs);
+                if (res.status === "ambiguous") {
+                  return { failure: { ambiguous: true, candidates: describeCands(res.candidates),
+                    error: `'${rawTarget}' matches multiple elements equally. Take browser_snapshot and click the exact @ref.` } };
+                }
+                if (res.status !== "ok") {
+                  failure = { candidates: describeCands(res.candidates),
+                    error: `Element '${rawTarget}' not found in DOM.` };
+                } else {
+                  el = byDesc.get(res.best.desc);
+                  resolvedVia = "scored-label";
+                  if (res.candidates.length > 1 && res.candidates[1].score >= 40) {
+                    nextCandidate = byDesc.get(res.candidates[1].desc);
+                  }
+                }
+              }
+              attempts.push({ step: "resolve", round, via: resolvedVia || undefined,
+                ok: Boolean(el), error: failure ? failure.error : undefined });
+              if (el) return { el, resolvedVia, nextCandidate };
+              if (round === 0) await sleep(700); // page may still be rendering
+              else return { failure };
             }
-            if (!el) {
-              return {
-                ok: false, verified: false, doNotClaimDone: true, staleRef: true,
-                error: `Ref '${rawTarget}' not found. Take a fresh browser_snapshot.`,
-              };
-            }
+            return { failure: { error: "Resolve failed." } };
           }
-          if (!el && /^[#.\[>:]/.test(rawTarget)) {
-            try { el = document.querySelector(rawTarget); } catch (_e) {}
-            if (el) resolvedVia = "selector";
+
+          const resolved = await resolveFresh();
+          if (!resolved.el) {
+            return { ok: false, verified: false, doNotClaimDone: true, attempts,
+              ...(resolved.failure || {}),
+              error: ((resolved.failure || {}).error || "Click target not found.") +
+                " Take a fresh browser_snapshot." };
           }
-          if (!el) {
-            const res = T.resolveTarget(rawTarget, items.map((i) => i.desc));
-            if (res.status === "ambiguous") {
-              return {
-                ok: false, verified: false, doNotClaimDone: true, ambiguous: true,
-                error: `'${rawTarget}' matches multiple elements equally. Take browser_snapshot and click the exact @ref.`,
-                candidates: describeCands(res.candidates),
-              };
-            }
-            if (res.status !== "ok") {
-              return {
-                ok: false, verified: false, doNotClaimDone: true,
-                error: `Element '${rawTarget}' not found in DOM.`,
-                candidates: describeCands(res.candidates),
-              };
-            }
-            el = byDesc.get(res.best.desc);
-            resolvedVia = "scored-label";
-            if (res.candidates.length > 1 && res.candidates[1].score >= 40) {
-              nextCandidate = byDesc.get(res.candidates[1].desc);
-            }
-          }
-          const desc = T.describeElement(el, window, "");
-          if (!desc.visible || !desc.enabled) {
-            return {
-              ok: false, verified: false, doNotClaimDone: true,
-              error: `'${desc.label || rawTarget}' is ${!desc.visible ? "hidden" : "disabled"}; not clicking it.`,
-            };
+          let el = resolved.el;
+          const ready = await T.waitForReady(el, window, 2500);
+          attempts.push({ step: "ready", ...ready });
+          if (!ready.ready) {
+            const desc = T.describeElement(el, window, "");
+            return { ok: false, verified: false, doNotClaimDone: true, attempts,
+              error: `'${desc.label || rawTarget}' is not clickable (${ready.reason}); not clicking it.` };
           }
           const before = T.pageState(document, window);
-          const at = T.clickElement(el, window);
-          await sleep(350);
-          let after = T.pageState(document, window);
-          let check = T.verifyChange(before, after);
+          let outcome = await T.clickWithFallbacks(el, window, ready,
+            () => T.verifyChange(before, T.pageState(document, window)));
+          attempts.push(...outcome.attempts.map((a) => ({ step: "click", ...a })));
           let retried = false;
-          if (!check.changed && nextCandidate && nextCandidate !== el && nextCandidate.isConnected) {
-            // One smart retry with the next-best candidate.
-            retried = true;
-            const before2 = T.pageState(document, window);
-            T.clickElement(nextCandidate, window);
-            await sleep(350);
-            after = T.pageState(document, window);
-            check = T.verifyChange(before2, after);
-            el = nextCandidate;
+          if (!outcome.verified && resolved.nextCandidate &&
+              resolved.nextCandidate !== el && resolved.nextCandidate.isConnected) {
+            const ready2 = await T.waitForReady(resolved.nextCandidate, window, 1500);
+            if (ready2.ready) {
+              retried = true;
+              const before2 = T.pageState(document, window);
+              outcome = await T.clickWithFallbacks(resolved.nextCandidate, window, ready2,
+                () => T.verifyChange(before2, T.pageState(document, window)));
+              attempts.push(...outcome.attempts.map((a) => ({ step: "click-next-candidate", ...a })));
+              el = resolved.nextCandidate;
+            }
           }
           const finalDesc = T.describeElement(el, window, "");
           return {
             ok: true,
-            verified: check.changed,
-            doNotClaimDone: !check.changed,
+            verified: outcome.verified,
+            doNotClaimDone: !outcome.verified,
             clicked: rawTarget,
             label: (finalDesc.label || rawTarget).slice(0, 80),
-            resolvedVia,
+            resolvedVia: resolved.resolvedVia,
+            strategy: outcome.strategy || undefined,
             retriedWithNextCandidate: retried,
-            clickAt: at,
-            changeSignals: check.signals,
-            note: check.changed
+            attempts,
+            changeSignals: outcome.signals || [],
+            note: outcome.verified
               ? undefined
               : "Click dispatched but no URL/title/focus/DOM change was observed; verify with browser_snapshot before claiming done.",
           };
@@ -855,11 +859,15 @@ async function handleCommand(command, args) {
         args: [target],
       });
 
-      await new Promise((r) => setTimeout(r, 200));
+      // Post-click snapshot must not hold the result hostage on heavy
+      // pages: race it, return the click verdict even if snapshot is slow.
       let snap = {};
       if (result && result.ok) {
         try {
-          snap = await runDomSnapshot(tab.id, true);
+          snap = await Promise.race([
+            runDomSnapshot(tab.id, true),
+            new Promise((r) => setTimeout(() => r({ snapshot: "", refs: {}, snapshotTimedOut: true }), 4000)),
+          ]);
         } catch (_e) {}
       }
       await pushBadgeToTab(tab.id, tab.active ? "Controlled by Agent" : "Background tab controlled", false);
@@ -870,6 +878,7 @@ async function handleCommand(command, args) {
         background: !tab.active,
         snapshot: snap.snapshot || "",
         refs: snap.refs || {},
+        snapshotTimedOut: snap.snapshotTimedOut || undefined,
       };
     }
 

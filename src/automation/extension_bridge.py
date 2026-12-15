@@ -21,6 +21,7 @@ class ChromeExtensionBridge:
         self._last_seen_at: Optional[float] = None
         self._pending: Dict[str, Dict[str, Any]] = {}
         self._active_tab_id: Optional[int] = None
+        self._last_page: Dict[str, Any] = {}
         self.on_status_change = on_status_change
 
     def is_connected(self) -> bool:
@@ -82,6 +83,11 @@ class ChromeExtensionBridge:
                     tab_id = entry["result"].get("tabId")
                     if isinstance(tab_id, int):
                         self._active_tab_id = tab_id
+                    if entry["result"].get("url"):
+                        self._last_page = {
+                            "url": str(entry["result"].get("url") or ""),
+                            "title": str(entry["result"].get("title") or ""),
+                        }
             if ev is not None:
                 ev.set()
             return True
@@ -160,7 +166,42 @@ class ChromeExtensionBridge:
         payload: Dict[str, Any] = {"target": target}
         if tab_id is not None:
             payload["tabId"] = int(tab_id)
-        return self.call("click", payload, timeout=14.0)
+        with self._lock:
+            before = dict(self._last_page)
+        started = time.time()
+        res = self.call("click", payload, timeout=20.0)
+        res.setdefault("attempts", [])
+        if isinstance(res["attempts"], list):
+            res["attempts"] = list(res["attempts"]) + [
+                {"step": "bridge", "ms": int((time.time() - started) * 1000),
+                 "timedOut": bool(res.get("timedOut"))}
+            ]
+        if not res.get("timedOut"):
+            return res
+        # Heavy page: the click may have landed while the reply was still
+        # being built. Verify with a fresh snapshot instead of blind-fail
+        # (and never blind-retry the click: that could double-submit).
+        snap = self.snapshot(interactive=True, tab_id=tab_id)
+        after = {"url": str(snap.get("url") or ""), "title": str(snap.get("title") or "")}
+        changed = bool(after["url"]) and bool(before.get("url")) and (
+            after["url"] != before.get("url") or after["title"] != before.get("title"))
+        res["attempts"].append({"step": "timeout-verify", "changed": changed,
+                                 "before": before, "after": after})
+        if changed:
+            return {
+                "ok": True, "verified": True, "recoveredFromTimeout": True,
+                "clicked": target, "attempts": res["attempts"],
+                "snapshot": snap.get("snapshot", ""), "refs": snap.get("refs", {}),
+                "tabId": snap.get("tabId"), "url": after["url"], "title": after["title"],
+                "note": "Click reply timed out on a heavy page, but the page "
+                        "changed, so the click landed. Verified by snapshot.",
+            }
+        res["error"] = (
+            "Click timed out and the page did not change; click may not have "
+            "landed. Take a fresh browser_snapshot before retrying."
+        )
+        res["doNotClaimDone"] = True
+        return res
 
     def drag(
         self,

@@ -119,17 +119,20 @@
 
   function isVisibleEl(el, win) {
     if (!el) return false;
+    // Rect first: on huge pages (Wikipedia-scale) getComputedStyle per
+    // element forces style work; a zero-size rect already means hidden.
+    var rect = el.getBoundingClientRect();
+    if (!(rect.width > 1 && rect.height > 1)) return false;
     var style = win.getComputedStyle(el);
     if (!style || style.display === "none" || style.visibility === "hidden") return false;
     if (parseFloat(style.opacity || "1") === 0) return false;
-    var rect = el.getBoundingClientRect();
-    return rect.width > 1 && rect.height > 1;
+    return true;
   }
 
   function describeElement(el, win, framePath) {
     var rect = el.getBoundingClientRect();
     var text = "";
-    try { text = (el.innerText || "").replace(/\s+/g, " ").trim().slice(0, 90); } catch (_e) {}
+    try { text = (el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 90); } catch (_e) {}
     var desc = {
       tag: (el.tagName || "").toLowerCase(),
       role: el.getAttribute("role") || (el.tagName || "").toLowerCase(),
@@ -176,11 +179,17 @@
       });
       // Shadow hosts that are not themselves interactive.
       try {
-        Array.from(root.querySelectorAll("*")).forEach(function (el) {
-          if (el.shadowRoot && nodes.indexOf(el) === -1) {
-            walk(el.shadowRoot, framePath + ">shadow", depth + 1);
+        // Full-DOM "*" scan is the heavy-page killer (10k+ nodes). Cap it:
+        // shadow hosts beyond the cap are skipped, interactive elements
+        // above are still all collected.
+        var all = root.querySelectorAll("*");
+        var cap = Math.min(all.length, 4000);
+        for (var si = 0; si < cap; si++) {
+          var host = all[si];
+          if (host.shadowRoot && nodes.indexOf(host) === -1) {
+            walk(host.shadowRoot, framePath + ">shadow", depth + 1);
           }
-        });
+        }
       } catch (_e) {}
       try {
         Array.from(root.querySelectorAll("iframe")).forEach(function (frame, i) {
@@ -424,6 +433,132 @@
     return result;
   }
 
+
+  // ---- Advanced click resilience -----------------------------------------
+  // Pure planners (Node-testable) + DOM executors. Heavy pages used to kill
+  // browser_click: 14s bridge timeout, then a stale @ref on retry. Now the
+  // click waits for readiness, re-resolves stale refs from a FRESH collect,
+  // tries pointer -> native -> dispatched strategies, and verifies.
+
+  // Ordered strategies for a readiness state. Covered elements skip the
+  // pointer sequence first (it would hit the overlay) and go native.
+  function planClickAttempts(state) {
+    state = state || {};
+    if (!state.visible || !state.enabled) return [];
+    if (state.covered) return ["native", "dispatch", "pointer"];
+    return ["pointer", "native", "dispatch"];
+  }
+
+  // Re-resolve a stale ref against fresh descriptors: exact fingerprint
+  // first, then href+label, then scored label. Never guesses on ambiguity.
+  function reresolveStale(stored, descriptors) {
+    if (!stored) return { status: "not_found", best: null, candidates: [] };
+    var list = descriptors || [];
+    if (stored.fingerprint) {
+      var exact = list.filter(function (d) {
+        return d.fingerprint === stored.fingerprint && d.visible !== false && d.enabled !== false;
+      });
+      if (exact.length === 1) return { status: "ok", best: { desc: exact[0], score: 100 }, via: "fingerprint", candidates: [] };
+      if (exact.length > 1) return { status: "ambiguous", best: null, candidates: exact.map(function (d) { return { desc: d, score: 100 }; }) };
+    }
+    if (stored.href && stored.label) {
+      var byHref = list.filter(function (d) {
+        return d.href === stored.href && norm(d.label) === norm(stored.label) &&
+          d.visible !== false && d.enabled !== false;
+      });
+      if (byHref.length === 1) return { status: "ok", best: { desc: byHref[0], score: 95 }, via: "href-label", candidates: [] };
+    }
+    var res = resolveTarget(stored.label || "", list);
+    res.via = res.status === "ok" ? "label" : "";
+    return res;
+  }
+
+  function sleepMs(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  // Wait until element is visible, enabled, connected and its rect is
+  // stable across two polls; scroll it into view; report overlay cover.
+  function waitForReady(el, win, timeoutMs) {
+    var deadline = Date.now() + (timeoutMs || 2500);
+    var lastRect = "";
+    var stablePolls = 0;
+    function poll() {
+      if (!el || !el.isConnected) return Promise.resolve({ ready: false, reason: "detached" });
+      try { el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" }); } catch (_e) {}
+      var desc = describeElement(el, win, "");
+      var r = el.getBoundingClientRect();
+      var key = [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)].join(",");
+      stablePolls = key === lastRect ? stablePolls + 1 : 0;
+      lastRect = key;
+      if (desc.visible && desc.enabled && stablePolls >= 1) {
+        var cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+        var top = null;
+        try { top = (el.ownerDocument || win.document).elementFromPoint(cx, cy); } catch (_e) {}
+        var covered = Boolean(top && top !== el && !el.contains(top) && !top.contains(el));
+        return Promise.resolve({
+          ready: true, visible: true, enabled: true, covered: covered,
+          coveredBy: covered ? (top.tagName || "").toLowerCase() : "",
+          inViewport: desc.inViewport,
+        });
+      }
+      if (Date.now() >= deadline) {
+        return Promise.resolve({
+          ready: false, visible: desc.visible, enabled: desc.enabled,
+          reason: !desc.visible ? "hidden" : !desc.enabled ? "disabled" : "unstable",
+        });
+      }
+      return sleepMs(120).then(poll);
+    }
+    return poll();
+  }
+
+  function runClickStrategy(el, win, strategy) {
+    if (strategy === "pointer") return clickElement(el, win);
+    var c = centerOf(el);
+    if (strategy === "native") { el.click(); }
+    else if (strategy === "dispatch") {
+      ["pointerdown", "mousedown", "pointerup", "mouseup", "click"].forEach(function (t) {
+        dispatchPointer(el, t, c.x, c.y, win);
+      });
+    }
+    return { x: Math.round(c.x), y: Math.round(c.y) };
+  }
+
+  // Try strategies in plan order; verify() is polled after each. Stops at
+  // the first verified change. Returns full attempt log, never silent.
+  function clickWithFallbacks(el, win, state, verify) {
+    var strategies = planClickAttempts(state);
+    var attempts = [];
+    var idx = 0;
+    function next() {
+      if (idx >= strategies.length) {
+        return Promise.resolve({ verified: false, attempts: attempts, strategy: "" });
+      }
+      var strategy = strategies[idx++];
+      var started = Date.now();
+      var at = null, error = "";
+      try { at = runClickStrategy(el, win, strategy); }
+      catch (e) { error = String((e && e.message) || e); }
+      var entry = { strategy: strategy, at: at, error: error || undefined, ms: 0, verified: false };
+      attempts.push(entry);
+      if (error) { entry.ms = Date.now() - started; return next(); }
+      // Poll verify up to ~900ms: navigation/DOM change can lag the click.
+      var deadline = Date.now() + 900;
+      function check() {
+        var res = verify ? verify() : { changed: false, signals: [] };
+        if (res.changed || Date.now() >= deadline) {
+          entry.ms = Date.now() - started;
+          entry.verified = Boolean(res.changed);
+          entry.signals = res.signals || [];
+          if (res.changed) return Promise.resolve({ verified: true, attempts: attempts, strategy: strategy, signals: res.signals });
+          return next();
+        }
+        return sleepMs(150).then(check);
+      }
+      return sleepMs(200).then(check);
+    }
+    return next();
+  }
+
   function pageState(doc, win) {
     var active = doc.activeElement;
     return {
@@ -463,6 +598,10 @@
     snapRangeValue: snapRangeValue,
     pageState: pageState,
     verifyChange: verifyChange,
+    planClickAttempts: planClickAttempts,
+    reresolveStale: reresolveStale,
+    waitForReady: waitForReady,
+    clickWithFallbacks: clickWithFallbacks,
   };
 
   global.__roseTargeting = api;
