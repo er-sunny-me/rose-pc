@@ -308,6 +308,13 @@ class PcSettings:
     # by voice doesn't work in this mode (dashboard stop still does).
     local_mic_input: bool = False
     click_overlay_enabled: bool = True
+    # Freefall-inspired controls (instant_commands.py): exact requests
+    # like "scroll down" run locally with no model call; Esc twice
+    # within a second stops everything; control_mode "background"
+    # posts input to a target window without moving the pointer.
+    instant_commands_enabled: bool = True
+    esc_esc_stop_enabled: bool = True
+    control_mode: str = "drive"  # drive | background
     telegram_enabled: bool = False
     telegram_bot_token: str = ""
     telegram_allowed_chat_ids: str = ""
@@ -401,6 +408,13 @@ class PcSettings:
             local_speaker_playback=bool(data.get("local_speaker_playback", True)),
             local_mic_input=bool(data.get("local_mic_input", False)),
             click_overlay_enabled=bool(data.get("click_overlay_enabled", True)),
+            instant_commands_enabled=bool(data.get("instant_commands_enabled", True)),
+            esc_esc_stop_enabled=bool(data.get("esc_esc_stop_enabled", True)),
+            control_mode=(
+                "background"
+                if str(data.get("control_mode", "drive") or "").strip().lower()
+                == "background" else "drive"
+            ),
             telegram_enabled=bool(data.get("telegram_enabled", False)),
             telegram_bot_token=str(data.get("telegram_bot_token", "") or ""),
             telegram_allowed_chat_ids=str(data.get("telegram_allowed_chat_ids", "") or ""),

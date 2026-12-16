@@ -85,6 +85,8 @@ export function HomePage({
       await onSend(text);
       setInput("");
       setPreviewB64(null);
+    } catch (e) {
+      onToast("error", e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }

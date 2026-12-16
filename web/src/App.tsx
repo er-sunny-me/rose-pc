@@ -397,7 +397,8 @@ export function App() {
   };
 
   const handleHomeSend = async (text: string) => {
-    await api.sendChat(text);
+    const res = await api.sendChat(text);
+    if (!res.ok) throw new Error("Message could not be sent. Check Settings → Model & API.");
     setView("chat");
     void refreshSessions();
   };

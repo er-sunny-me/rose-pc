@@ -734,6 +734,12 @@ class RosePcBackend:
             rag_index=self.rag_index,
         )
         self.multi_agent.controller = self.controller
+        # Freefall-inspired controls: apply the saved control mode and
+        # arm Esc-Esc stop (Windows only; a no-op elsewhere).
+        self.controller.set_control_mode(
+            getattr(self.settings, "control_mode", "drive"))
+        if getattr(self.settings, "esc_esc_stop_enabled", True):
+            self.controller.start_esc_watcher(self._on_esc_esc_stop)
         self.macro_recorder = MacroRecorder(
             controller=self.controller,
             on_change=lambda: self._broadcast({"type": "macros_changed", "macros": self.macro_recorder.list_macros()}),
@@ -876,6 +882,14 @@ class RosePcBackend:
             # Live-toggle: creates/primes the offset pipeline mid-stream
             # (or drops it) without a restart.
             self.wake_detector.set_multi_align(bool(effective.wake_word_multi_align))
+            # Freefall-inspired controls take effect without a restart.
+            if getattr(self, "controller", None) is not None:
+                self.controller.set_control_mode(
+                    getattr(effective, "control_mode", "drive"))
+                if getattr(effective, "esc_esc_stop_enabled", True):
+                    self.controller.start_esc_watcher(self._on_esc_esc_stop)
+                else:
+                    self.controller.stop_esc_watcher()
             if effective.model_id and effective.model_id not in self.discovered_models:
                 self.discovered_models.insert(0, effective.model_id)
             if (
@@ -3459,6 +3473,7 @@ class RosePcBackend:
         threading.Thread(target=_resume, daemon=True, name="RoseVoiceResume").start()
 
     def start_session(self, client_id=None, allow_pc_audio: bool = False) -> Dict[str, Any]:
+        self.controller.clear_stop()
         with self._lock:
             return self._start_session_locked(client_id, allow_pc_audio=allow_pc_audio)
 
@@ -3555,7 +3570,18 @@ class RosePcBackend:
         self._stop_timer.daemon = True
         self._stop_timer.start()
 
+    def _on_esc_esc_stop(self) -> None:
+        """Esc pressed twice within a second: stop everything now."""
+        self.controller.request_stop("Stopped with Esc-Esc")
+        self._append_log(
+            "Task", "Esc-Esc: stopped. Completed actions remain in effect.",
+            kind="system")
+        self._broadcast({"type": "toast", "level": "warn",
+                         "message": "Esc-Esc: Rose stopped."})
+        self.stop_session()
+
     def stop_session(self, preserve_error: bool = False) -> Dict[str, Any]:
+        self.controller.request_stop("Stopped by user")
         self.controller.approval.cancel()
         with self._lock:
             if self._task_cancel is not None:
@@ -3637,6 +3663,25 @@ class RosePcBackend:
                 return {"ok": True, "mode": "text_session", "sessionId": res["sessionId"]}
             self._append_log("System", f"Could not start a new session: {res.get('error')}", kind="error")
             return {"ok": False, "error": res.get("error")}
+        # Instant commands (Freefall-inspired): exact requests like
+        # "scroll down" / "next tab" / "background mode" run locally
+        # with no model call, through the same approval + stop gates.
+        if getattr(self.settings, "instant_commands_enabled", True):
+            instant = self.controller.run_instant_command(clean)
+            if instant is not None:
+                self._append_log("You", clean, kind="chat")
+                label = instant.get("label") or instant.get("tool", "")
+                if instant.get("ok"):
+                    self._append_log("Action", f"✓ {label} (instant)",
+                                     kind="action")
+                else:
+                    self._append_log(
+                        "Action",
+                        f"✗ {label}: {instant.get('error', 'failed')}",
+                        kind="action")
+                return {"ok": bool(instant.get("ok")), "mode": "instant",
+                        "label": label, "result": instant}
+        self.controller.clear_stop()
         mode = (
             "gemini_live"
             if self.live_client.is_connected

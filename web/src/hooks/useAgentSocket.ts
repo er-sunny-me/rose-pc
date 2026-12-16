@@ -186,6 +186,14 @@ export function useAgentSocket() {
   const [ownsAudio, setOwnsAudio] = useState(false);
   const audioRef = useRef<WebAudioEngine>(new WebAudioEngine());
   const settingsRef = useRef<PcSettings>(DEFAULT_SETTINGS);
+  const envSourcesRef = useRef<EnvSources>({
+    api_key: false,
+    inception_api_key: false,
+    tavily_api_key: false,
+    openrouter_api_key: false,
+    openai_api_key: false,
+    opencode_api_key: false,
+  });
   const mutedRef = useRef(false);
   const localSpeakerActiveRef = useRef(false);
   const localMicActiveRef = useRef(false);
@@ -222,7 +230,10 @@ export function useAgentSocket() {
       // per-tab flag — arming there only opens this tab's mic.
       if (snap.settings.local_mic_input) setWakeArmed(snap.wakeArmed);
     }
-    if (snap.envSources) setEnvSources(snap.envSources);
+    if (snap.envSources) {
+      setEnvSources(snap.envSources);
+      envSourcesRef.current = snap.envSources;
+    }
     setAvailableVoices(snap.availableVoices);
     setLanguageModes(snap.languageModes);
     setDiscoveredModels(snap.discoveredModels);
@@ -345,12 +356,31 @@ export function useAgentSocket() {
 
   const startLiveSession = useCallback(async () => {
     if (!clientId.current) throw new Error("Wait for the dashboard to connect.");
+    const current = settingsRef.current;
+    if (
+      current.voice_provider === "openai_realtime" &&
+      !current.openai_api_key?.trim() &&
+      !envSourcesRef.current.openai_api_key
+    ) {
+      throw new Error(
+        "OpenAI Realtime needs an OpenAI API key — add it in Settings → Voice, or switch voice back to Gemini Live."
+      );
+    }
+    if (
+      current.voice_provider !== "openai_realtime" &&
+      !current.api_key?.trim() &&
+      !envSourcesRef.current.api_key
+    ) {
+      throw new Error("Add your Gemini API key in Settings → Model & API, then tap Start talking.");
+    }
     // PC-mic mode: the backend engine owns the mic — opening the
     // browser mic too would feed Gemini two interleaved inputs.
     // (If the PC mic then fails to open, the backend falls back to
     // browser mode and the auto-start effect below opens it.)
     if (!settingsRef.current.local_mic_input) {
-      if (!(await ensureBrowserAudioStarted())) return;
+      if (!(await ensureBrowserAudioStarted())) {
+        throw new Error("Microphone could not start. Allow mic access in the browser, then try again.");
+      }
     }
     // PC-mic mode: the backend flag rules wake listening — forcing
     // the toggle ON here would lie after the session ends if the

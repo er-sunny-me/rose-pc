@@ -8,9 +8,9 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     headers: { "Content-Type": "application/json" },
     ...init,
   });
-  const data = await res.json();
-  if (!res.ok && data?.error) {
-    throw new Error(String(data.error));
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new Error(String(data?.error || `Request failed (${res.status}).`));
   }
   return data as T;
 }

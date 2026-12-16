@@ -1,5 +1,9 @@
 import base64
 import ctypes
+try:
+    import ctypes.wintypes
+except Exception:  # non-Windows
+    pass
 from difflib import SequenceMatcher
 import glob
 import io
@@ -26,6 +30,11 @@ import src.automation.research_helper as research_helper
 from src.automation.browser_provider import BrowserProvider
 from src.core.click_overlay import AgentControlBanner, ClickHighlightOverlay
 from src.automation.desktop_provider import DesktopProvider, activate_named_control
+from src.automation.instant_commands import (
+    BackgroundPoster,
+    EscEscWatcher,
+    parse_instant_command,
+)
 from src.core.vault_manager import BlindPasswordVault
 from src.core.workspace_manager import get_workspace_paths, save_hermes_report
 from src.execution.sandbox import SandboxRunner
@@ -287,6 +296,17 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
                 }
             },
             "required": ["keys"],
+        },
+    },
+    {
+        "name": "set_control_mode",
+        "description": "Switch desktop control mode. 'drive' (default) uses the real mouse/keyboard. 'background' posts input to a target window without moving the user's pointer or stealing focus — scroll/type/press/click then act in that window while the user keeps working elsewhere. Background input is unverified: some apps ignore posted messages, so inspect before claiming success. Switch back to 'drive' for normal control.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "mode": {"type": "STRING", "description": "drive or background"},
+            },
+            "required": ["mode"],
         },
     },
     {
@@ -1310,6 +1330,17 @@ class PcController:
         self.ui_retry_delay = max(0.0, float(ui_retry_delay))
         self.ui_sleep_fn = ui_sleep_fn or time.sleep
         self.app_verify_timeout = APP_VERIFY_TIMEOUT
+        # Freefall-inspired controls (see instant_commands.py + NOTICE.md):
+        # control_mode "drive" uses the real pointer/keyboard as before;
+        # "background" posts Win32 messages to a target window so the
+        # user's pointer and foreground app stay untouched.
+        self.control_mode = "drive"
+        self.background_hwnd: Optional[int] = None
+        self.background_poster = BackgroundPoster()
+        self._stop_event = threading.Event()
+        self._stop_reason = ""
+        self._last_scroll: Optional[Tuple[str, int, float]] = None
+        self._esc_watcher: Optional[EscEscWatcher] = None
 
     def capture_screenshot_base64(self, max_width: int = 1600, quality: int = 75) -> Optional[str]:
         try:
@@ -2311,7 +2342,108 @@ class PcController:
         except Exception:
             return name
 
+    # -- Freefall-inspired controls -------------------------------------
+    _ACTING_TOOLS = frozenset({
+        "click_element", "click_coordinates", "click_screen_text",
+        "vision_click", "move_mouse", "drag_mouse", "scroll_screen",
+        "type_text", "press_hotkey", "open_app", "open_url",
+        "focus_window", "run_powershell", "browser_click",
+        "browser_fill", "browser_press", "browser_scroll",
+    })
+
+    def set_control_mode(self, mode: str,
+                         hwnd: Optional[int] = None) -> Dict[str, Any]:
+        mode = str(mode or "").strip().lower()
+        if mode not in ("drive", "background"):
+            return {"ok": False,
+                    "error": "Control mode must be 'drive' or 'background'."}
+        if mode == "background" and not BackgroundPoster.available():
+            return {"ok": False, "mode": self.control_mode,
+                    "error": "Background mode needs Windows; staying in "
+                             f"{self.control_mode} mode."}
+        self.control_mode = mode
+        if hwnd:
+            self.background_hwnd = int(hwnd)
+        elif mode == "background" and not self.background_hwnd:
+            # Default target: the window in front when the mode is set.
+            self.background_hwnd = self.get_foreground_window_id() or None
+        return {"ok": True, "mode": mode,
+                "backgroundHwnd": self.background_hwnd}
+
+    def request_stop(self, reason: str = "Stopped by user") -> None:
+        self._stop_reason = reason
+        self._stop_event.set()
+        try:
+            self.approval.cancel()
+        except Exception:
+            pass
+
+    def clear_stop(self) -> None:
+        self._stop_event.clear()
+        self._stop_reason = ""
+
+    @property
+    def stop_requested(self) -> bool:
+        return self._stop_event.is_set()
+
+    def start_esc_watcher(self, on_stop: Callable[[], None]) -> bool:
+        if self._esc_watcher is None:
+            self._esc_watcher = EscEscWatcher(on_stop)
+        return self._esc_watcher.start()
+
+    def stop_esc_watcher(self) -> None:
+        if self._esc_watcher is not None:
+            self._esc_watcher.stop()
+            self._esc_watcher = None
+
+    def run_instant_command(self, text: str) -> Optional[Dict[str, Any]]:
+        """Run an exact instant command without the model, else None.
+
+        Goes through execute(), so approvals and the Esc-Esc stop gate
+        apply exactly as they do to model-chosen tools.
+        """
+        cmd = parse_instant_command(text, last_scroll=self._last_scroll)
+        if cmd is None:
+            return None
+        self.clear_stop()
+        res = self.execute(cmd.tool, dict(cmd.args))
+        if isinstance(res, dict):
+            res = {**res, "instant": True, "label": cmd.label,
+                   "tool": cmd.tool}
+        return res
+
+    def _background_target(self) -> int:
+        return int(self.background_hwnd or
+                   self.get_foreground_window_id() or 0)
+
+    def _background_result(self, posted: bool,
+                           extra: Optional[Dict[str, Any]] = None
+                           ) -> Dict[str, Any]:
+        res: Dict[str, Any] = {
+            "ok": bool(posted),
+            "mode": "background",
+            "verified": False,
+            "pointerMoved": False,
+            "note": ("Posted to the target window without moving your "
+                     "pointer. Some apps ignore posted input — inspect "
+                     "before claiming it landed."),
+        }
+        if extra:
+            res.update(extra)
+        if not posted:
+            res["error"] = ("Background input could not be posted to the "
+                            "target window. Nothing was sent to the "
+                            "foreground app instead.")
+        return res
+
     def execute(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+        if name == "set_control_mode":
+            return self.set_control_mode(
+                str(args.get("mode", "")), args.get("hwnd"))
+        if self._stop_event.is_set() and name in self._ACTING_TOOLS:
+            return {"ok": False, "stopped": True,
+                    "error": self._stop_reason or "Stopped by user",
+                    "doNotClaimDone": True}
         # Skills v2 allowed-tools gate: inside an explicitly activated
         # skill scope, tools outside allowed-tools need user approval
         # (any level except full_access, where the user chose no popups).
@@ -2496,6 +2628,9 @@ class PcController:
                 return res
 
             if name == "click_coordinates":
+                if args.get("atCursor"):
+                    pos = pyautogui.position()
+                    args = {**args, "x": pos.x, "y": pos.y}
                 raw_x = float(args["x"])
                 raw_y = float(args["y"])
                 space = str(args.get("coordSpace", "screen")).lower().strip()
@@ -2513,6 +2648,17 @@ class PcController:
                     y = int(raw_y)
                 button = str(args.get("button", "left")).lower()
                 clicks = int(args.get("clicks", 1))
+                if self.control_mode == "background":
+                    hwnd = self._background_target()
+                    cx, cy = x, y
+                    if user32 is not None and hwnd:
+                        pt = ctypes.wintypes.POINT(x, y)
+                        if user32.ScreenToClient(hwnd, ctypes.byref(pt)):
+                            cx, cy = pt.x, pt.y
+                    posted = self.background_poster.click(
+                        hwnd, cx, cy, button=button, clicks=clicks)
+                    return self._background_result(
+                        posted, {"x": x, "y": y, "button": button})
                 try:
                     _before_title = self.get_active_window_title() or ""
                 except Exception:
@@ -2593,6 +2739,14 @@ class PcController:
             if name == "scroll_screen":
                 direction = str(args.get("direction", "down")).lower()
                 amount = max(1, int(args.get("amount", 5)))
+                self._last_scroll = (direction, amount, time.monotonic())
+                if self.control_mode == "background":
+                    sx = int(float(args["x"])) if args.get("x") is not None else 0
+                    sy = int(float(args["y"])) if args.get("y") is not None else 0
+                    posted = self.background_poster.scroll(
+                        self._background_target(), direction, amount, sx, sy)
+                    return self._background_result(
+                        posted, {"direction": direction, "amount": amount})
                 if args.get("x") is not None and args.get("y") is not None:
                     pyautogui.moveTo(int(float(args["x"])), int(float(args["y"])))
                 before_thumb = self._capture_screen_thumb()
@@ -2622,6 +2776,13 @@ class PcController:
             if name == "type_text":
                 text = str(args.get("text", ""))
                 press_enter = bool(args.get("pressEnter", False))
+                if self.control_mode == "background":
+                    hwnd = self._background_target()
+                    posted = self.background_poster.type_text(hwnd, text)
+                    if posted and press_enter:
+                        posted = self.background_poster.press_keys(
+                            hwnd, ["enter"])
+                    return self._background_result(posted, {"typed": text})
                 before_thumb = self._capture_screen_thumb()
                 if text.isascii():
                     ok, err, attempts = self._retry_ui(
@@ -2665,6 +2826,10 @@ class PcController:
                 keys = [str(k).lower() for k in (args.get("keys") or [])]
                 if not keys:
                     return {"ok": False, "error": "No keys provided"}
+                if self.control_mode == "background":
+                    posted = self.background_poster.press_keys(
+                        self._background_target(), keys)
+                    return self._background_result(posted, {"keys": keys})
                 if len(keys) == 1:
                     ok, err, attempts = self._retry_ui(
                         lambda: pyautogui.press(keys[0]),
