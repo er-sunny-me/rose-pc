@@ -55,5 +55,24 @@ class TestStopRunningInstanceSource(unittest.TestCase):
         self.assertIn("CREATE_NO_WINDOW", body)
 
 
+class TestDirtyFilesIgnoreUntracked(unittest.TestCase):
+    """21 Dec 2026: self-update stuck forever on untracked ``bin/``."""
+
+    def _status(self, stdout):
+        done = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=stdout, stderr="")
+        return mock.patch.object(self_update, "_git", return_value=done)
+
+    def test_untracked_bin_does_not_block(self):
+        with self._status("?? bin/\n"):
+            self.assertEqual(self_update._dirty_files(Path(".")), [])
+            self.assertEqual(self_update._untracked_files(Path(".")), ["bin/"])
+
+    def test_tracked_modification_still_blocks(self):
+        with self._status(" M src/app.py\n?? bin/\n"):
+            self.assertEqual(
+                self_update._dirty_files(Path(".")), ["src/app.py"])
+
+
 if __name__ == "__main__":
     unittest.main()

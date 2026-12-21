@@ -54,10 +54,27 @@ def _head(repo: Path) -> str:
 
 
 def _dirty_files(repo: Path) -> List[str]:
+    """Tracked files with local modifications — these block an update.
+
+    Untracked files (``??`` in porcelain, e.g. a local ``bin/`` folder of
+    downloaded tools) do NOT block: a fast-forward pull leaves them alone
+    unless an incoming commit adds the same path, which ``update()``
+    checks separately. Blocking on any untracked file made self-update
+    impossible on a normal install (21 Dec 2026: stuck on ``bin/``).
+    """
     r = _git(repo, "status", "--porcelain")
     if r.returncode != 0:
         return []
-    return [line[3:].strip() for line in r.stdout.splitlines() if line.strip()]
+    return [line[3:].strip() for line in r.stdout.splitlines()
+            if line.strip() and not line.startswith("??")]
+
+
+def _untracked_files(repo: Path) -> List[str]:
+    r = _git(repo, "status", "--porcelain")
+    if r.returncode != 0:
+        return []
+    return [line[3:].strip() for line in r.stdout.splitlines()
+            if line.startswith("??")]
 
 
 _version_cache: Dict[str, Any] = {}
@@ -123,6 +140,7 @@ def check(repo: Optional[Path] = None) -> Dict[str, Any]:
         "updateAvailable": count > 0,
         "incomingCommits": subjects,
         "dirtyFiles": _dirty_files(repo),
+        "untrackedFiles": _untracked_files(repo),
     }
 
 
@@ -158,6 +176,27 @@ def update(repo: Optional[Path] = None, python_exe: Optional[str] = None) -> Dic
                 + ", ".join(info["dirtyFiles"][:10])
             ),
         }
+    # Untracked files only block when an incoming commit adds the same
+    # path (git would refuse to overwrite them); otherwise pull is safe.
+    untracked = info.get("untrackedFiles") or []
+    if untracked:
+        incoming = _git(repo, "diff", "--name-only", "HEAD..origin/main")
+        incoming_files = [f.strip() for f in incoming.stdout.splitlines() if f.strip()]
+        collisions = [
+            u for u in untracked
+            if any(f == u.rstrip("/") or f.startswith(u.rstrip("/") + "/")
+                   for f in incoming_files)
+        ]
+        if collisions:
+            return {
+                **info,
+                "updated": False,
+                "error": (
+                    "Untracked local files would be overwritten by the "
+                    "update, stopped so nothing is lost: "
+                    + ", ".join(collisions[:10])
+                ),
+            }
     old = info["currentCommit"]
     pull = _git(repo, "pull", "--ff-only", "origin", "main", timeout=300)
     if pull.returncode != 0:
