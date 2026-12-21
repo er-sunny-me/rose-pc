@@ -167,36 +167,42 @@ def update(repo: Optional[Path] = None, python_exe: Optional[str] = None) -> Dic
             "message": "Already on the latest version. " + command["message"],
             "globalCommand": command,
         }
-    if info["dirtyFiles"]:
+    # The agent must handle this itself — never send the user to rename
+    # folders or run git by hand (21 Dec 2026). Rules:
+    # - tracked local edits block ONLY if an incoming commit touches the
+    #   same file (real overwrite risk); other edits survive a ff pull.
+    # - untracked files never block: if an incoming commit adds the same
+    #   path, the local copy is renamed aside automatically (nothing lost).
+    incoming = _git(repo, "diff", "--name-only", "HEAD..origin/main")
+    incoming_files = [f.strip() for f in incoming.stdout.splitlines() if f.strip()]
+    dirty_overlap = [d for d in info["dirtyFiles"] if d in incoming_files]
+    if dirty_overlap:
         return {
             **info,
             "updated": False,
             "error": (
-                "Local changes present, update stopped so nothing is lost: "
-                + ", ".join(info["dirtyFiles"][:10])
+                "Local edits in files the update also changes, stopped so "
+                "nothing is lost: " + ", ".join(dirty_overlap[:10])
             ),
         }
-    # Untracked files only block when an incoming commit adds the same
-    # path (git would refuse to overwrite them); otherwise pull is safe.
-    untracked = info.get("untrackedFiles") or []
-    if untracked:
-        incoming = _git(repo, "diff", "--name-only", "HEAD..origin/main")
-        incoming_files = [f.strip() for f in incoming.stdout.splitlines() if f.strip()]
-        collisions = [
-            u for u in untracked
-            if any(f == u.rstrip("/") or f.startswith(u.rstrip("/") + "/")
-                   for f in incoming_files)
-        ]
-        if collisions:
-            return {
-                **info,
-                "updated": False,
-                "error": (
-                    "Untracked local files would be overwritten by the "
-                    "update, stopped so nothing is lost: "
-                    + ", ".join(collisions[:10])
-                ),
-            }
+    auto_renamed: List[str] = []
+    for u in info.get("untrackedFiles") or []:
+        base = u.rstrip("/")
+        if any(f == base or f.startswith(base + "/") for f in incoming_files):
+            src = repo / base
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            dst = repo / f"{base}.bak-{stamp}"
+            try:
+                src.rename(dst)
+                auto_renamed.append(f"{base} -> {dst.name}")
+            except Exception as exc:
+                return {
+                    **info,
+                    "updated": False,
+                    "error": f"Could not move local {base} aside: {exc}",
+                }
+    if auto_renamed:
+        info = {**info, "autoRenamed": auto_renamed}
     old = info["currentCommit"]
     pull = _git(repo, "pull", "--ff-only", "origin", "main", timeout=300)
     if pull.returncode != 0:
@@ -236,6 +242,7 @@ def update(repo: Optional[Path] = None, python_exe: Optional[str] = None) -> Dic
         "dependenciesError": deps_error,
         "restartRequired": True,
         "globalCommand": command,
+        "autoRenamed": info.get("autoRenamed", []),
         "message": command["message"],
     }
 
