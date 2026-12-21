@@ -125,8 +125,12 @@ class UiActionRetryTests(unittest.TestCase):
         self.assertEqual(res["attempts"], 2)
 
         with patch("src.automation.pc_controller.pyautogui.moveTo"), \
-                patch("src.automation.pc_controller.pyautogui.dragTo",
-                      side_effect=[OSError("busy"), None]):
+                patch("src.automation.pc_controller.pyautogui.mouseDown",
+                      side_effect=[OSError("busy"), None]), \
+                patch("src.automation.pc_controller.pyautogui.mouseUp"), \
+                patch.object(ctrl, "_capture_region_thumb",
+                             side_effect=[bytes(96 * 96),
+                                          bytes([200]) * (96 * 96)]):
             res = ctrl.execute("drag_mouse",
                                {"startX": 0, "startY": 0, "endX": 50, "endY": 50})
         self.assertTrue(res["ok"], res)
@@ -275,6 +279,65 @@ class SetClipboardVerifyTests(unittest.TestCase):
             res = ctrl.execute("set_clipboard", {"text": "hello"})
         self.assertFalse(res["ok"])
         self.assertFalse(res["verified"])
+
+
+class DragStrokeTests(unittest.TestCase):
+    """Drawing canvases need a held-down stream of moves, not a teleport."""
+
+    def test_stroke_holds_button_through_many_steps(self):
+        ctrl = _ctrl()
+        with patch("src.automation.pc_controller.pyautogui.moveTo") as mv, \
+                patch("src.automation.pc_controller.pyautogui.mouseDown") as down, \
+                patch("src.automation.pc_controller.pyautogui.mouseUp") as up:
+            ctrl._drag_stroke([(500, 500), (700, 500)])
+        down.assert_called_once_with(button="left")
+        up.assert_called_once_with(button="left")
+        # Start move + interpolated steps (200px / 10px = 20 steps).
+        self.assertGreaterEqual(mv.call_count, 15)
+        self.assertEqual(mv.call_args_list[-1].args, (700, 500))
+
+    def test_points_path_draws_shape_in_one_stroke(self):
+        ctrl = _ctrl()
+        with patch("src.automation.pc_controller.pyautogui.moveTo") as mv, \
+                patch("src.automation.pc_controller.pyautogui.mouseDown") as down, \
+                patch("src.automation.pc_controller.pyautogui.mouseUp") as up, \
+                patch.object(ctrl, "_capture_region_thumb",
+                             side_effect=[bytes(96 * 96), bytes([200]) * (96 * 96)]):
+            res = ctrl.execute("drag_mouse", {
+                "points": [[100, 100], [300, 100], [300, 300], [100, 100]],
+            })
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["verified"], res)
+        down.assert_called_once()
+        up.assert_called_once()
+        self.assertEqual(mv.call_args_list[-1].args, (100, 100))
+
+    def test_unregistered_stroke_retries_slow_then_reports_unverified(self):
+        ctrl = _ctrl()
+        same = bytes(96 * 96)
+        with patch("src.automation.pc_controller.pyautogui.moveTo"), \
+                patch("src.automation.pc_controller.pyautogui.mouseDown") as down, \
+                patch("src.automation.pc_controller.pyautogui.mouseUp"), \
+                patch.object(ctrl, "_capture_region_thumb",
+                             side_effect=[same, same, same]):
+            res = ctrl.execute("drag_mouse",
+                               {"startX": 500, "startY": 500,
+                                "endX": 700, "endY": 500})
+        self.assertTrue(res["ok"], res)
+        self.assertFalse(res["verified"], res)
+        self.assertTrue(res["slowRetried"], res)
+        self.assertTrue(res["doNotClaimDone"], res)
+        self.assertEqual(down.call_count, 2)  # first pass + slow retry
+
+    def test_button_released_even_if_move_fails(self):
+        ctrl = _ctrl()
+        with patch("src.automation.pc_controller.pyautogui.moveTo",
+                   side_effect=[None, OSError("gone")]), \
+                patch("src.automation.pc_controller.pyautogui.mouseDown"), \
+                patch("src.automation.pc_controller.pyautogui.mouseUp") as up:
+            with self.assertRaises(OSError):
+                ctrl._drag_stroke([(0, 0), (100, 0)])
+        up.assert_called_once_with(button="left")
 
 
 if __name__ == "__main__":

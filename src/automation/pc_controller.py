@@ -9,6 +9,7 @@ import glob
 import io
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -245,7 +246,17 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "drag_mouse",
-        "description": "Drag mouse from (startX, startY) to (endX, endY).",
+        "description": (
+            "Drag mouse from (startX, startY) to (endX, endY) as one slow, "
+            "continuous stroke (mouse held down through many small steps, so "
+            "drawing canvases register it). To DRAW a shape/curve, pass "
+            "'points': [[x, y], ...] with every corner/waypoint of the stroke "
+            "in order — one call draws the whole shape without lifting the "
+            "mouse. Optional 'duration' (seconds) overrides the automatic "
+            "distance-based speed. The result reports verified/screenChanged; "
+            "if verified is false the stroke did not register (wrong area or "
+            "an overlay is blocking) — inspect the screen before retrying."
+        ),
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -253,8 +264,14 @@ PC_TOOL_DECLARATIONS: List[Dict[str, Any]] = [
                 "startY": {"type": "NUMBER"},
                 "endX": {"type": "NUMBER"},
                 "endY": {"type": "NUMBER"},
+                "points": {
+                    "type": "ARRAY",
+                    "description": "Optional ordered [[x, y], ...] waypoints for one continuous stroke (drawing). Overrides start/end.",
+                    "items": {"type": "ARRAY", "items": {"type": "NUMBER"}},
+                },
+                "duration": {"type": "NUMBER"},
             },
-            "required": ["startX", "startY", "endX", "endY"],
+            "required": [],
         },
     },
     {
@@ -1812,6 +1829,64 @@ class PcController:
         changed = sum(1 for a, b in zip(before, after) if abs(a - b) > 12)
         return changed / float(len(before))
 
+    def _capture_region_thumb(
+        self, bbox: Tuple[int, int, int, int], thumb_size: Tuple[int, int] = (96, 96)
+    ) -> Optional[bytes]:
+        """Downscaled grayscale snapshot of one screen region (drag bbox).
+
+        A thin drawn line is invisible in a whole-screen thumbnail diff, so
+        drag verification compares only the region the stroke covered.
+        """
+        try:
+            left, top, width, height = bbox
+            with mss.mss() as sct:
+                shot = sct.grab({"left": left, "top": top,
+                                 "width": max(1, width), "height": max(1, height)})
+                img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX").convert("L")
+                return img.resize(thumb_size, Image.Resampling.BILINEAR).tobytes()
+        except Exception:
+            return None
+
+    def _drag_stroke(self, points: List[Tuple[int, int]],
+                     duration: Optional[float] = None) -> None:
+        """One continuous held-down stroke through every point.
+
+        Drawing canvases (Quick, Draw!, Paint, whiteboards) only register a
+        stroke from a real pointerdown followed by a stream of pointermove
+        events. The old instant moveTo + 0.35s dragTo teleported to the start
+        and crossed in one fast jump, so canvases dropped the stroke while
+        the tool still reported success. This moves to the start, settles,
+        presses, then walks the path in small steps at a distance-based
+        speed, and always releases the button.
+        """
+        if len(points) < 2:
+            raise ValueError("drag_mouse needs at least two points")
+        total_dist = sum(
+            math.hypot(b[0] - a[0], b[1] - a[1])
+            for a, b in zip(points, points[1:])
+        )
+        if duration is None or duration <= 0:
+            # ~350 px/s, at least 0.7s so short strokes still emit moves.
+            duration = min(6.0, max(0.7, total_dist / 350.0))
+        pyautogui.moveTo(points[0][0], points[0][1], duration=0.2)
+        self.ui_sleep_fn(0.12)  # let the canvas see hover/pointerenter first
+        pyautogui.mouseDown(button="left")
+        try:
+            self.ui_sleep_fn(0.08)
+            for a, b in zip(points, points[1:]):
+                seg = math.hypot(b[0] - a[0], b[1] - a[1])
+                steps = max(4, int(seg / 10))
+                seg_time = duration * (seg / total_dist) if total_dist else duration
+                step_sleep = max(0.005, seg_time / steps)
+                for i in range(1, steps + 1):
+                    x = int(a[0] + (b[0] - a[0]) * i / steps)
+                    y = int(a[1] + (b[1] - a[1]) * i / steps)
+                    pyautogui.moveTo(x, y)
+                    self.ui_sleep_fn(step_sleep)
+            self.ui_sleep_fn(0.08)
+        finally:
+            pyautogui.mouseUp(button="left")
+
     def _click_verify_fields(
         self,
         before_title: str,
@@ -2720,18 +2795,75 @@ class PcController:
                 return res
 
             if name == "drag_mouse":
-                sx, sy = int(float(args["startX"])), int(float(args["startY"]))
-                ex, ey = int(float(args["endX"])), int(float(args["endY"]))
+                raw_points = args.get("points")
+                if raw_points:
+                    points = [(int(float(p[0])), int(float(p[1])))
+                              for p in raw_points]
+                else:
+                    points = [
+                        (int(float(args["startX"])), int(float(args["startY"]))),
+                        (int(float(args["endX"])), int(float(args["endY"]))),
+                    ]
+                duration = args.get("duration")
+                duration = float(duration) if duration else None
+                pad = 30
+                xs = [p[0] for p in points]
+                ys = [p[1] for p in points]
+                bbox = (max(0, min(xs) - pad), max(0, min(ys) - pad),
+                        max(xs) - min(xs) + 2 * pad,
+                        max(ys) - min(ys) + 2 * pad)
+                before_thumb = self._capture_region_thumb(bbox)
                 ok, err, attempts = self._retry_ui(
-                    lambda: (pyautogui.moveTo(sx, sy),
-                             pyautogui.dragTo(ex, ey, duration=0.35, button="left")),
+                    lambda: self._drag_stroke(points, duration),
                     "drag_mouse",
                 )
                 if not ok:
                     return {"ok": False, "error": err, "attempts": attempts, "retried": True}
-                time.sleep(0.3)
+                self.ui_sleep_fn(0.3)
+                after_thumb = self._capture_region_thumb(bbox)
+                diff = self._screen_thumb_diff(before_thumb, after_thumb)
+                screen_changed = True if diff is None else (diff >= 0.002)
+                slow_retried = False
+                if not screen_changed:
+                    # Stroke did not register (canvas missed the fast pass or
+                    # an overlay ate it): one automatic retry at half speed
+                    # before reporting failure to the agent.
+                    slow_retried = True
+                    base = duration or min(
+                        6.0, max(0.7, sum(
+                            math.hypot(b[0] - a[0], b[1] - a[1])
+                            for a, b in zip(points, points[1:])) / 350.0))
+                    ok, err, _ = self._retry_ui(
+                        lambda: self._drag_stroke(points, base * 2),
+                        "drag_mouse_slow_retry",
+                    )
+                    if ok:
+                        self.ui_sleep_fn(0.3)
+                        after_thumb = self._capture_region_thumb(bbox)
+                        diff = self._screen_thumb_diff(before_thumb, after_thumb)
+                        screen_changed = True if diff is None else (diff >= 0.002)
                 self._push_screen_frame()
-                res = {"ok": True}
+                res: Dict[str, Any] = {
+                    "ok": True,
+                    "points": [list(p) for p in points],
+                    "verified": bool(screen_changed),
+                    "screenChanged": bool(screen_changed),
+                }
+                if diff is not None:
+                    res["screenDiff"] = round(diff, 4)
+                if slow_retried:
+                    res["slowRetried"] = True
+                if not screen_changed:
+                    res["nothingChangedOnScreen"] = True
+                    res["doNotClaimDone"] = True
+                    res["verificationNote"] = (
+                        "Drag stroke did not visibly register even after a "
+                        "slower retry — coordinates may be outside the canvas "
+                        "or an overlay/dialog is blocking it. Inspect the "
+                        "screen (get_screen_state / browser_snapshot), clear "
+                        "any overlay, and retry inside the visible canvas. "
+                        "Do NOT tell the user it drew/succeeded."
+                    )
                 if attempts > 1:
                     res.update(attempts=attempts, retried=True)
                 return res
