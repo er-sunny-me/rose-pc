@@ -10,7 +10,7 @@ Rose is a local-first AI agent that lives on your Windows PC. You talk to it nat
 - **Python 3.10–3.12** (the one-click installer provisions 3.12 automatically if needed)
 - **Microphone & speakers** for voice interaction
 - **API keys** in `.env` (at least `GEMINI_API_KEY`; optional `INCEPTION_API_KEY`, `TAVILY_API_KEY`)
-- **Node.js** — only needed if you modify and rebuild `web/src` (a prebuilt bundle is included in `web/dist`)
+- **Rust toolchain (`cargo` / `rustc`) + MSVC Build Tools** — only needed to build the native desktop UI (`rust-app/`) from source
 
 ---
 
@@ -65,11 +65,13 @@ curl -fsSL https://raw.githubusercontent.com/er-sunny-me/rose-pc/main/scripts/in
    .venv\Scripts\python.exe app.py
    ```
 
-4. **Open the Dashboard** — opens automatically at:
+4. **Launch the Native Rust UI** — run `run_gema_pc.bat` (auto-launches `rust-app\target\release\Rose.exe` if built, or starts the local API server on `http://127.0.0.1:8765`). To build the Rust desktop app from source:
 
+   ```powershell
+   cargo build --release --manifest-path rust-app\Cargo.toml
    ```
-   http://127.0.0.1:8765
-   ```
+
+   `Rose.exe` automatically starts the Python backend in the background if it isn't already running.
 
 ---
 
@@ -115,6 +117,7 @@ rose gui [--port 8765] [--ws-port 8766] [--no-browser] [--tray]
 | `GET /api/state` / `GET /api/health` | Full dashboard state snapshot & server health |
 | `POST /api/chat` | Send text prompt (routes to Gemini Live if active, else the chosen text provider) |
 | `POST /api/providers/test` | Test one text provider with a real tiny request (pass/fail + reason) |
+| `POST /api/models/provider` | Auto-fetch available models for any configured provider (`live`, `mercury`, `gemini`, `nvidia`, `openrouter`, `cloudflare`, `zai`, `custom`) |
 | `POST /api/session/start` / `stop` / `mute` | Control Gemini Live voice session & mic mute |
 | `GET /api/commands` / `DELETE /api/commands` | Inspect or clear live command history |
 | `GET /api/multi-agent` / `POST /api/multi-agent/run` | Inspect or launch Voice-Linked Multi-Agent DAG runs |
@@ -162,7 +165,9 @@ flowchart LR
 - **Agent Link (phone ↔ PC ↔ other agents)** — optional, off by default. When enabled in Settings, Rose listens only on your Tailscale address (port 8767) behind a pairing token (shown once, stored encrypted) so the Rose Android app or another agent can send messages/tasks. Dangerous actions still go through the same approvals — the link never bypasses them. Protocol: [docs/agent-link.md](docs/agent-link.md).
 - **Long-Term Memory & User Intelligence** — SQLite vector memory (local 256-dim + optional Gemini embeddings), knowledge graph, user model, temporal pattern tracking, and multi-step Goal Planner.
 - **Zero-Eyes DPAPI Password Vault** — encrypts credentials via Windows DPAPI; the AI can blind-autofill logins without ever reading raw passwords/emails. Sign in anywhere in Chrome (with the Rose extension loaded) and the dashboard asks "Save password?" like a browser — nothing is saved until you click Save, and "Never for this site" is remembered. Manage everything in Settings → Password Vault.
-- **Clean glass dashboard** — React + TypeScript UI with sidebar conversations (with delete), dark theme by default (5 themes), skills and schedules panels, and a small voice wave beside the mic. The floating desktop Rose widget is **off by default**; turn it on in Settings if you want it.
+- **Native Rust Desktop UI (`rust-app/`)** — lightweight GPU-rendered Windows app built with `eframe`/`egui` (the old React web dashboard has been removed). Includes sidebar conversations (with delete), 5 themes (dark by default), Dashboard, Chat, Agents & Tasks, Automations, Skills, Memory, Tools & MCP, Voice settings, and Settings.
+- **Backend Model & API + Role Routing** — full provider setup inside **Settings → Backend model & API** (`Gemini Live` / `OpenAI Realtime` voice + `Mercury`, `Gemini`, `NVIDIA NIM`, `OpenRouter`, `Cloudflare Workers AI`, `Z.ai`, `Custom`, `Codex CLI`, `OpenCode CLI`, `OpenCode API`). Entering an API key automatically fetches available models; clicking the model name opens a searchable dropdown (no extra buttons) with inline **Save** and **Test connection** buttons. **Agent & Judge Role Routing** shows every configured provider with its active model and lets you pin provider + model per role (`Judge`, `Coding`, `Research`, `Review`).
+- **Chrome Extension Bridge** — MV3 extension in `chrome-extension/` featuring the Rose wave logo and matching dark Rose popup theme (`popup.html`). Load unpacked from `chrome://extensions` and click **Reload** after updates.
 - **Multi-provider text brain** — pick Gemini, NVIDIA NIM, OpenRouter, Cloudflare Workers AI, Z.ai, Inception Mercury, or a Custom endpoint (OpenAI/Anthropic/Gemini format) in Settings, each with its free-tier note, key link and a real Test connection check; automatic fallback with notice if the chosen provider fails. Voice is Gemini Live by default, with an OpenAI Realtime option labelled *Testing phase*.
 - **Skills v2 (Agent Skills standard)** — 11 bundled `SKILL.md` playbooks with `allowed-tools` scoping (tools outside a skill's list need approval), `scripts/`/`references/`/`assets/` resources, install from a local folder, `.zip`, or GitHub URL with validation (no symlinks, no secret files, size caps), approval-gated `run_skill_script`, and per-skill usage stats that tie-break matching. Ask Rose to "install this skill" with a GitHub link, or drop a folder into `Rose_AI_Workspace/skills/`.
 
@@ -200,7 +205,7 @@ flowchart TB
     subgraph L1["1. You & Live Interfaces"]
         direction LR
         UI_Mic["Mic & Speakers — Hey Rose / Hey Jarvis"]
-        UI_Web["Web Dashboard — Chat, Tasks, Vault"]
+        UI_Web["Native Rust UI (Rose.exe) — Chat, Tasks, Vault, Settings"]
         UI_Tray["Windows System Tray & Mini HUD — Silent Background App"]
     end
 
@@ -326,7 +331,7 @@ Execution modes supported in `src/intelligence/multi_agent.py`: `auto` (smart ro
 | **External Agents & Integrations** | [src/automation/agent_caller.py](src/automation/agent_caller.py), [src/automation/research_helper.py](src/automation/research_helper.py), [src/automation/mcp_client.py](src/automation/mcp_client.py) | Discovers local agents (`Hermes`, `Claude Code`, `OpenCode`, `Antigravity IDE`, `Cursor`, `VS Code`), searches web/research sources, and connects MCP plugins/skills dynamically. |
 | **Safety, Audit & Vault** | [src/core/approval.py](src/core/approval.py), [src/core/vault_manager.py](src/core/vault_manager.py) | Enforces `ask` / `balanced` / `full_auto` / `full_access` levels, pops Win32 approval dialogs for risky actions, writes daily JSONL audit logs, and stores logins encrypted with Windows DPAPI (Zero-Eyes autofill). |
 | **Memory & Intelligence** | [src/memory/memory_store.py](src/memory/memory_store.py), [src/intelligence/](src/intelligence/), [src/core/workspace_manager.py](src/core/workspace_manager.py), [src/memory/cron_scheduler.py](src/memory/cron_scheduler.py) | Stores vector memories in `Rose_AI_Workspace/02_Database/rose_memory.db`, builds a knowledge graph + user model + goal plans, manages skills & persona files, and triggers scheduled cron jobs. |
-| **Web Dashboard & Tray** | [web/src/](web/src/), [src/integrations/tray_icon.py](src/integrations/tray_icon.py) | Built with React + TypeScript + Vite (`web/dist` prebuilt) with chat-first layout, **Tasks**, **Memory & Cron**, **Intelligence**, **Pass Vault**, **Settings**, and silent Windows System Tray mode. |
+| **Native Rust UI & Tray** | [rust-app/](rust-app/), [src/integrations/tray_icon.py](src/integrations/tray_icon.py) | 100% pure Rust (`eframe`/`egui`) native Windows GUI talking to the local API server (`:8765`), with 5 themes, Dashboard, Chat, Agents & Tasks, Automations, Skills, Memory, Tools & MCP, Voice settings, Backend Model & API auto-fetch picker, Agent & Judge Role Routing, and Windows System Tray support. |
 
 ---
 
@@ -344,12 +349,10 @@ To run the full test discovery:
 .\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_*.py"
 ```
 
-To rebuild the frontend after editing `web/src`:
+To build the native Rust desktop UI (`rust-app/target/release/Rose.exe`):
 
-```bat
-cd web
-npm install
-npm run build
+```powershell
+cargo build --release --manifest-path rust-app\Cargo.toml
 ```
 
 ---
@@ -358,7 +361,7 @@ npm run build
 
 On startup, Rose creates `Rose_AI_Workspace` on your Windows Desktop:
 
-- `01_Config/settings.json` — non-secret saved dashboard preferences
+- `01_Config/settings.json` — saved app preferences (API keys are DPAPI-encrypted at rest)
 - `02_Database/rose_memory.db` — SQLite memories, knowledge graph, tasks, cron jobs, multi-agent checkpoints, and DPAPI vault
 - `03_User_Intelligence/` — exported snapshots of user model, goals, and behavior patterns
 - `04_Research_And_Writing/` — Hermes research reports and generated briefs
@@ -370,7 +373,7 @@ On startup, Rose creates `Rose_AI_Workspace` on your Windows Desktop:
 ## Notes
 
 - Rose runs **locally on your Windows PC** — `.env` keys, DPAPI vault credentials, and SQLite memory stay on your machine.
-- If `app.py` says Rose is already running, it opens your existing dashboard instead of starting a duplicate instance.
+- If `app.py` says Rose is already running, it reuses the existing local API server instead of starting a duplicate instance. The native Rust UI (`Rose.exe`) enforces single-instance mode and brings the existing window to the front.
 - See [docs/upgrade.md](docs/upgrade.md) for the historical development log and [docs/EXECUTION.md](docs/EXECUTION.md) for detailed LangGraph execution configuration.
 
 ## License
