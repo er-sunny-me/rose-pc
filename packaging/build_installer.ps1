@@ -22,16 +22,22 @@ $PyZip = Join-Path $CacheDir $PyZipName
 Write-Host "=== Rose AI Windows Installer Builder ===" -ForegroundColor Cyan
 Write-Host "Repo: $RepoRoot"
 
-# 1. Build Rose.exe (release)
+# 1. Build Rose.exe (release, static CRT so Rose.exe never needs VCRUNTIME140.dll)
 if (-not $SkipRustBuild) {
-    Write-Host "`n[1/5] Building Rose.exe (release)..." -ForegroundColor Yellow
+    Write-Host "`n[1/5] Building Rose.exe (release, +crt-static)..." -ForegroundColor Yellow
     if (-not $env:CARGO_HOME -and (Test-Path "D:\dev-cache\.cargo")) {
         $env:CARGO_HOME = "D:\dev-cache\.cargo"
         $env:RUSTUP_HOME = "D:\dev-cache\.rustup"
         $env:PATH = "$env:CARGO_HOME\bin;$env:PATH"
     }
-    cargo build --release --manifest-path (Join-Path $RepoRoot "rust-app\Cargo.toml")
-    if ($LASTEXITCODE -ne 0) { throw "Cargo build failed with exit code $LASTEXITCODE" }
+    $prevRustFlags = $env:RUSTFLAGS
+    $env:RUSTFLAGS = if ($prevRustFlags) { "$prevRustFlags -C target-feature=+crt-static" } else { "-C target-feature=+crt-static" }
+    try {
+        cargo build --release --manifest-path (Join-Path $RepoRoot "rust-app\Cargo.toml")
+        if ($LASTEXITCODE -ne 0) { throw "Cargo build failed with exit code $LASTEXITCODE" }
+    } finally {
+        $env:RUSTFLAGS = $prevRustFlags
+    }
 }
 $RoseExe = Join-Path $RepoRoot "rust-app\target\release\Rose.exe"
 if (-not (Test-Path $RoseExe)) { throw "Rose.exe not found at $RoseExe" }
@@ -101,6 +107,40 @@ foreach ($dll in @("_tkinter.pyd", "tcl86t.dll", "tk86t.dll", "zlib1.dll")) {
 }
 Copy-CleanDir (Join-Path $BasePy "Lib\tkinter") (Join-Path $PyLibDir "tkinter")
 Copy-CleanDir (Join-Path $BasePy "tcl") (Join-Path $PyDir "tcl")
+
+# Bundle app-local Microsoft VC++ CRT DLLs next to Rose.exe AND inside backend\python\
+# (ensures fresh PCs without VC++ Redistributable never hit VCRUNTIME140.dll / MSVCP140.dll errors)
+$CrtCandidates = @()
+if (Test-Path "D:\VSBuildTools2022\VC\Redist\MSVC") {
+    $CrtCandidates += Get-ChildItem "D:\VSBuildTools2022\VC\Redist\MSVC" -Directory -ErrorAction SilentlyContinue |
+        Sort-Object Name -Descending |
+        ForEach-Object { Join-Path $_.FullName "x64\Microsoft.VC143.CRT" }
+}
+$CrtCandidates += @(
+    "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT",
+    "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT",
+    "C:\Windows\System32"
+)
+$CrtDir = $null
+foreach ($cand in $CrtCandidates) {
+    $resolved = Resolve-Path $cand -ErrorAction SilentlyContinue | Select-Object -Last 1
+    if ($resolved -and (Test-Path (Join-Path $resolved.Path "vcruntime140.dll"))) {
+        $CrtDir = $resolved.Path
+        break
+    }
+}
+if ($CrtDir) {
+    Write-Host "Bundling VC++ CRT DLLs from $CrtDir..." -ForegroundColor Yellow
+    foreach ($crtDll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll", "concrt140.dll")) {
+        $src = Join-Path $CrtDir $crtDll
+        if (Test-Path $src) {
+            Copy-Item $src (Join-Path $PyDir $crtDll) -Force
+            Copy-Item $src (Join-Path $StageDir $crtDll) -Force
+        }
+    }
+} else {
+    Write-Warning "VC++ Redistributable CRT DLL directory not found; Python native wheels may require VC++ Redistributable on clean PCs."
+}
 
 # 4. Install Python dependencies into embedded Lib\site-packages
 Write-Host "`n[4/5] Installing requirements.txt into embedded Python..." -ForegroundColor Yellow

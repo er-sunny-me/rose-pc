@@ -21,7 +21,6 @@ DefaultDirName={localappdata}\Programs\Rose
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=output
 OutputBaseFilename=RoseSetup
 SetupIconFile=..\rust-app\icons\rose.ico
@@ -43,6 +42,7 @@ Name: "startup"; Description: "Start Rose AI automatically when Windows starts";
 
 [Files]
 Source: "{#StagingDir}\Rose.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#StagingDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StagingDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\NOTICE.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StagingDir}\backend\*"; DestDir: "{app}\backend"; Flags: ignoreversion recursesubdirs createallsubdirs
