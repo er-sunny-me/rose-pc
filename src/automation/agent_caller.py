@@ -70,11 +70,43 @@ def _find_cli(names: List[str], extra_paths: Optional[List[str]] = None) -> Opti
     return None
 
 
+_CMD_META_RE = re.compile(r"[&|;<>^%\r\n]")
+
+
+def _resolve_npm_cmd_shim(exe: str) -> Optional[List[str]]:
+    """Resolve a standard Windows npm `.cmd` shim to `[node.exe, entrypoint.js]` so cmd.exe is avoided."""
+    if not exe or not os.path.isfile(exe):
+        return None
+    try:
+        with open(exe, "r", encoding="utf-8", errors="replace") as f:
+            body = f.read(4096)
+    except OSError:
+        return None
+    m = re.search(r'"%(?:dp0|~dp0)%\\([^"]+\.(?:c?js|mjs))"', body, re.IGNORECASE)
+    if not m:
+        return None
+    rel_js = m.group(1).replace("/", os.sep).replace("\\", os.sep).lstrip("\\/")
+    base_dir = os.path.dirname(os.path.abspath(exe))
+    js_path = os.path.abspath(os.path.join(base_dir, rel_js))
+    if not os.path.isfile(js_path):
+        return None
+    local_node = os.path.join(base_dir, "node.exe")
+    node_exe = local_node if os.path.isfile(local_node) else (shutil.which("node.exe") or shutil.which("node"))
+    if not node_exe:
+        return None
+    return [node_exe, js_path]
+
+
 def _wrap_cli_cmd(exe: str, args: List[str]) -> List[str]:
     lower = exe.lower()
     if lower.endswith(".ps1"):
         return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", exe, *args]
     if lower.endswith((".cmd", ".bat")):
+        resolved = _resolve_npm_cmd_shim(exe)
+        if resolved is not None:
+            return [*resolved, *args]
+        if _CMD_META_RE.search(exe) or any(_CMD_META_RE.search(str(a)) for a in args):
+            raise ValueError("Refusing unsafe cmd.exe metacharacters when invoking batch/cmd shim.")
         return ["cmd", "/c", exe, *args]
     return [exe, *args]
 

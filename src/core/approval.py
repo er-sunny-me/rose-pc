@@ -64,7 +64,7 @@ def is_destructive(name, args):
 _SENSITIVE_READ_BASENAMES = frozenset({
     "settings.json", "rose_memory.db", "credentials", "credentials.json",
     "service-account.json", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
-    ".credentials", ".netrc",
+    ".credentials", ".netrc", "dashboard_chat.json", "workspace_index.db",
 })
 _SENSITIVE_READ_SUFFIXES = (".pem", ".key", ".pfx", ".p12", ".kdbx", ".keytab")
 _SENSITIVE_READ_MARKERS = ("/.rose_pc/", "/.gema_pc/", "/01_config/settings.json")
@@ -75,29 +75,58 @@ def is_sensitive_read_path(raw_path) -> bool:
     p = str(raw_path or "").strip().strip('"').lower().replace("\\", "/")
     if not p:
         return False
-    base = p.rstrip("/").rsplit("/", 1)[-1]
-    if base in _SENSITIVE_READ_BASENAMES or base.startswith(".env"):
+    # Strip NTFS Alternate Data Stream suffixes (e.g. ".env::$DATA") without
+    # stripping a Windows drive letter prefix like "c:".
+    if len(p) >= 2 and p[1] == ":" and p[0].isalpha():
+        p = p[:2] + p[2:].split(":", 1)[0]
+    else:
+        p = p.split(":", 1)[0]
+    parts = [seg.rstrip(" .") for seg in p.split("/") if seg != ""]
+    if not parts:
+        return False
+    normalized = "/".join(parts)
+    if p.startswith("/") and not normalized.startswith("/"):
+        normalized = "/" + normalized
+    base = parts[-1]
+    if base in _SENSITIVE_READ_BASENAMES or base.startswith(".env") or base.startswith("approval_"):
         return True
-    if any(p.endswith(sfx) for sfx in _SENSITIVE_READ_SUFFIXES):
+    if any(base.endswith(sfx) for sfx in _SENSITIVE_READ_SUFFIXES):
         return True
-    return any(marker in p for marker in _SENSITIVE_READ_MARKERS)
+    return any(marker in normalized for marker in _SENSITIVE_READ_MARKERS)
 
 
-SENSITIVE_ARG_KEYS = ("password", "token", "apiKey")
+_SENSITIVE_KEY_SUBSTRINGS = (
+    "password", "passwd", "secret", "token", "apikey", "api_key",
+    "authorization", "cookie", "credential", "private_key",
+)
 CONTENT_ARG_KEYS = ("text", "value", "content")
+
+
+def _is_sensitive_key(key) -> bool:
+    kl = str(key or "").lower()
+    return any(sub in kl for sub in _SENSITIVE_KEY_SUBSTRINGS)
+
+
+def _redact_sensitive(obj):
+    if isinstance(obj, dict):
+        return {k: _redact_sensitive(v) for k, v in obj.items() if not _is_sensitive_key(k)}
+    if isinstance(obj, list):
+        return [_redact_sensitive(item) for item in obj]
+    return obj
 
 
 def sanitize_args(name, args):
     """Copy of args safe to show in a dialog preview or write to the audit
-    log: secret keys removed, and free-text payloads dropped for
+    log: secret keys removed recursively, and free-text payloads dropped for
     fill/write tools (their content is never needed to review a decision)."""
-    details = {k: v for k, v in (args or {}).items() if k not in SENSITIVE_ARG_KEYS}
+    details = _redact_sensitive(args if isinstance(args, dict) else {})
     if name in ("browser_fill", "type_text", "set_clipboard", "write_file"):
         details = {k: v for k, v in details.items() if k not in CONTENT_ARG_KEYS}
     return details
 
 
 def needs_approval(level, name, args):
+    args = args or {}
     if level == "full_access":
         return False
     if is_destructive(name, args):
@@ -190,9 +219,13 @@ class ApprovalDialog:
         remember = bool(remember) and name in SESSION_REMEMBER_TOOLS \
             and not is_destructive(name, args)
         with self._lock:
+            now = time.monotonic()
+            expired_sigs = [sig for sig, until in self._declined_until.items() if until <= now]
+            for sig in expired_sigs:
+                del self._declined_until[sig]
             if remember and name in self._session_allowed:
                 return "approved"
-            if self._declined_until.get(signature, 0) > time.monotonic():
+            if self._declined_until.get(signature, 0) > now:
                 return "declined"
             entry = self._inflight.get(signature)
             if entry is None:

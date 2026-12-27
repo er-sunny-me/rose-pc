@@ -10,3 +10,6 @@ web/node_modules/
 web/tsconfig.tsbuildinfo
 bin/
 rust-app/target/
+packaging/.cache/
+packaging/staging/
+packaging/output/

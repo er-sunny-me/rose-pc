@@ -1137,11 +1137,16 @@ _GITHUB_URL_RE = re.compile(
 )
 
 
+_CMD_META_RE = re.compile(r"[&|;<>^%\r\n]")
+
+
 def _download_github_skill(url: str, dest: Path, fetcher: Optional[Callable[[str], bytes]] = None) -> Path:
     m = _GITHUB_URL_RE.match(url.strip())
     if not m:
         raise ValueError("expected a https://github.com/<owner>/<repo>[/tree/<branch>/<path>] URL")
     owner, repo, branch, subpath = m.group(1), m.group(2), m.group(3), (m.group(4) or "").strip("/")
+    if subpath and any(part == ".." for part in subpath.replace("\\", "/").split("/")):
+        raise ValueError(f"GitHub subpath escapes repository root: {subpath!r}")
     branches = [branch] if branch else ["main", "master"]
     last_error: Optional[Exception] = None
     for br in branches:
@@ -1162,7 +1167,17 @@ def _download_github_skill(url: str, dest: Path, fetcher: Optional[Callable[[str
             _safe_extract_zip(zip_path, extract_dir)
             roots = [p for p in extract_dir.iterdir() if p.is_dir()]
             repo_root = roots[0] if len(roots) == 1 else extract_dir
-            return (repo_root / subpath) if subpath else repo_root
+            if subpath:
+                repo_root_resolved = repo_root.resolve()
+                target = (repo_root / subpath).resolve()
+                if repo_root_resolved not in target.parents and target != repo_root_resolved:
+                    raise ValueError(f"GitHub subpath escapes repository root: {subpath!r}")
+                return target
+            return repo_root
+        except ValueError as e:
+            if "escapes repository root" in str(e):
+                raise
+            last_error = e
         except Exception as e:  # try next default branch
             last_error = e
     raise ValueError(f"could not download skill from GitHub: {last_error}")
@@ -1264,14 +1279,20 @@ def run_skill_script(
         return {"ok": False, "error": f"no such script {rel!r} in skill {skill.name!r}.",
                 "available": skill.resources().get("scripts", []), "doNotClaimDone": True}
     ext = target.suffix.lower()
+    clean_args = [str(a) for a in (args or [])][:20]
     if ext in (".bat", ".cmd"):
+        if _CMD_META_RE.search(str(target)) or any(_CMD_META_RE.search(a) for a in clean_args):
+            return {
+                "ok": False,
+                "error": "Refusing unsafe shell metacharacters when invoking batch script.",
+                "doNotClaimDone": True,
+            }
         cmd = [str(target)]
     elif ext in _SCRIPT_INTERPRETERS:
         cmd = _SCRIPT_INTERPRETERS[ext]() + [str(target)]
     else:
         return {"ok": False, "error": f"script type {ext or '(none)'} is not runnable "
                 f"(allowed: {sorted(_SCRIPT_INTERPRETERS) + ['.bat', '.cmd']}).", "doNotClaimDone": True}
-    clean_args = [str(a) for a in (args or [])][:20]
     bounded_timeout = max(1.0, min(float(timeout or 30.0), 120.0))
     try:
         proc = subprocess.run(

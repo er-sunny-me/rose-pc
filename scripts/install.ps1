@@ -239,23 +239,16 @@ function Install-RoseMain {
     & $venvPython -m pip install -r (Join-Path $target "requirements.txt")
     if ($LASTEXITCODE -ne 0) { throw "pip install failed." }
 
-    $webDist = Join-Path $target "web\dist\index.html"
-    if (-not (Test-Path $webDist)) {
-        $npm = Get-Command npm -ErrorAction SilentlyContinue
-        if ($npm) {
-            Write-Step "Building Web UI bundle..."
-            Push-Location (Join-Path $target "web")
-            try {
-                if (-not (Test-Path "node_modules")) { & $npm.Source install }
-                & $npm.Source run build
-            } finally {
-                Pop-Location
-            }
-        } else {
-            Write-Warning "web\dist\index.html missing and npm not found. Install Node.js or pull pre-built web/dist."
-        }
-    } else {
-        Write-Step "Pre-built Web UI found (Node.js not required)."
+    $launchExe = Join-Path $target "rust-app\target\release\Rose.exe"
+    $manifest = Join-Path $target "rust-app\Cargo.toml"
+    $cargo = Get-Command cargo.exe -ErrorAction SilentlyContinue
+    if ($cargo) {
+        Write-Step "Building native Rose desktop app..."
+        & $cargo.Source build --locked --release --manifest-path $manifest
+        if ($LASTEXITCODE -ne 0) { throw "Rust build failed. Check your Cargo and MSVC installation." }
+    }
+    if (-not (Test-Path -LiteralPath $launchExe -PathType Leaf)) {
+        throw "Rose.exe is missing. Install Rust (Cargo) and MSVC Build Tools, then rerun the installer."
     }
 
     $envFile = Join-Path $target ".env"
@@ -265,25 +258,12 @@ function Install-RoseMain {
         Write-Step "Created .env template (add GEMINI_API_KEY in Settings on first launch)."
     }
 
-    Write-Step "Generating Rose desktop icon..."
-    $icoPath = ""
-    try {
-        Push-Location $target
-        $icoOut = & $venvPython -c "from src.integrations.tray_icon import ensure_rose_ico; print(ensure_rose_ico() or '')"
-        if ($icoOut -and (Test-Path $icoOut.Trim())) {
-            $icoPath = $icoOut.Trim()
-        }
-    } catch {
-    } finally {
-        Pop-Location
-    }
-
+    $icoPath = Join-Path $target "rust-app\icons\rose.ico"
     if (-not $skipLnk) {
-        $launchExe = if (Test-Path $venvPythonW) { $venvPythonW } else { $venvPython }
         $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Rose AI.lnk"
         $programsLnk = Join-Path ([Environment]::GetFolderPath("Programs")) "Rose AI.lnk"
-        New-RoseShortcut $desktopLnk $launchExe "app.py --tray" $target $icoPath
-        New-RoseShortcut $programsLnk $launchExe "app.py --tray" $target $icoPath
+        New-RoseShortcut $desktopLnk $launchExe "" $target $icoPath
+        New-RoseShortcut $programsLnk $launchExe "" $target $icoPath
         Write-Step "Created Desktop & Start Menu shortcut: Rose AI"
     }
 
@@ -292,9 +272,8 @@ function Install-RoseMain {
     Write-Host ""
     Write-Host "Rose AI is installed cleanly at: $target" -ForegroundColor Green
     if (-not $skipLaunch) {
-        Write-Step "Launching Rose AI Desktop App (System Tray + Browser Dashboard)..."
-        $launchExe = if (Test-Path $venvPythonW) { $venvPythonW } else { $venvPython }
-        Start-Process -FilePath $launchExe -ArgumentList "app.py --tray" -WorkingDirectory $target
+        Write-Step "Launching Rose AI Desktop App (Native Rust)..."
+        Start-Process -FilePath $launchExe -WorkingDirectory $target
     }
 }
 

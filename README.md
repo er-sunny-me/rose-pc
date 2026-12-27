@@ -18,7 +18,7 @@ Rose is a local-first AI agent that lives on your Windows PC. You talk to it nat
 
 ### Option A: Windows — One-Click Install (Recommended)
 
-Run **one command** in Windows PowerShell (no Node.js required; auto-installs a compatible Python 3.12 via `winget` if no Python 3.10–3.12 is present (a newer system Python is left untouched), sets up `.venv`, creates Desktop & Start Menu **`Rose AI`** shortcuts with system tray support, and launches Rose):
+Run **one command** in Windows PowerShell (no Node.js required; auto-installs a compatible Python 3.12 via `winget` if no Python 3.10–3.12 is present (a newer system Python is left untouched), sets up `.venv`, creates Desktop & Start Menu **`Rose AI`** shortcuts for the native Rust app, and launches Rose):
 
 ```powershell
 irm https://raw.githubusercontent.com/er-sunny-me/rose-pc/main/scripts/install.ps1 | iex
@@ -62,16 +62,11 @@ curl -fsSL https://raw.githubusercontent.com/er-sunny-me/rose-pc/main/scripts/in
    ```bat
    python -m venv .venv
    .venv\Scripts\python.exe -m pip install -r requirements.txt
+   cargo build --locked --release --manifest-path rust-app\Cargo.toml
    .venv\Scripts\python.exe app.py
    ```
 
-4. **Launch the Native Rust UI** — run `run_gema_pc.bat` (auto-launches `rust-app\target\release\Rose.exe` if built, or starts the local API server on `http://127.0.0.1:8765`). To build the Rust desktop app from source:
-
-   ```powershell
-   cargo build --release --manifest-path rust-app\Cargo.toml
-   ```
-
-   `Rose.exe` automatically starts the Python backend in the background if it isn't already running.
+4. **Launch the Rust app** with `run_gema_pc.bat` or `rose`. The batch launcher builds `rust-app\target\release\Rose.exe` if missing. Building requires Cargo and the MSVC C++ Build Tools. Rose starts its local Python API in the background. For an API-only process use `.venv\Scripts\python.exe app.py --no-browser`.
 
 ---
 

@@ -167,9 +167,9 @@ class ClickHighlightOverlay:
 
             cx = 62
             cy = 62
-            left = max(0, int(x - cx))
-            top = max(0, int(y - cy))
-            root.geometry(f"{win_w}x{win_h}+{left}+{top}")
+            left = int(x - cx)
+            top = int(y - cy)
+            root.geometry(f"{win_w}x{win_h}{left:+d}{top:+d}")
             root.update_idletasks()
             _show_window_noactivate(root.winfo_id(), left, top, win_w, win_h)
 
@@ -399,8 +399,8 @@ class AgentControlBanner:
                 hide_state["after_id"] = None
 
             if bounds is not None and (bounds[2] - bounds[0]) >= win_w:
-                left = max(0, int((bounds[0] + bounds[2] - win_w) // 2))
-                top = max(0, int(bounds[1] + 6))
+                left = int((bounds[0] + bounds[2] - win_w) // 2)
+                top = int(bounds[1] + 6)
             else:
                 sw = root.winfo_screenwidth()
                 left = max(0, (sw - win_w) // 2)
@@ -417,7 +417,7 @@ class AgentControlBanner:
                 fill="#ecfeff",
                 font=("Segoe UI", 9, "bold"),
             )
-            root.geometry(f"{win_w}x{win_h}+{left}+{top}")
+            root.geometry(f"{win_w}x{win_h}{left:+d}{top:+d}")
             root.update_idletasks()
             _show_window_noactivate(root.winfo_id(), left, top, win_w, win_h)
             hide_state["after_id"] = root.after(duration_ms, do_hide)

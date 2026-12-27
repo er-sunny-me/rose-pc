@@ -217,11 +217,23 @@ class PcAudioEngine:
         speakers idle the mic flows freely.
         """
         with self._out_lock:
-            queued = self._out_total_samples > 0
-        return queued or (time.monotonic() - self._last_speaker_ts) < self.ECHO_GUARD_TAIL_S
+            return self._out_total_samples > 0 or (
+                time.monotonic() - self._last_speaker_ts < self.ECHO_GUARD_TAIL_S
+            )
 
     def set_muted(self, muted: bool) -> None:
         self._muted = muted
+
+    @staticmethod
+    def _start_stream(stream) -> None:
+        try:
+            stream.start()
+        except Exception:
+            try:
+                stream.close()
+            except Exception:
+                pass
+            raise
 
     def _open_input_stream(self, preferred_label: str = "auto") -> Tuple[sd.InputStream, int, str]:
         catalog = list_audio_devices()["inputs"]
@@ -268,7 +280,7 @@ class PcAudioEngine:
                         blocksize=blocksize,
                         callback=self._mic_callback,
                     )
-                    stream.start()
+                    self._start_stream(stream)
                     return stream, int(sr), cand["label"]
                 except Exception as e:
                     last_err = e
@@ -281,7 +293,7 @@ class PcAudioEngine:
                 blocksize=960,
                 callback=self._mic_callback,
             )
-            stream.start()
+            self._start_stream(stream)
             return stream, self.INPUT_SAMPLE_RATE, "System Default Mic"
         except Exception as e:
             raise RuntimeError(f"Could not open any microphone ({last_err or e})") from e
@@ -321,7 +333,7 @@ class PcAudioEngine:
                         latency="high",
                         callback=self._out_callback,
                     )
-                    stream.start()
+                    self._start_stream(stream)
                     return stream, int(sr), cand["label"]
                 except Exception as e:
                     last_err = e
@@ -335,7 +347,7 @@ class PcAudioEngine:
                 latency="high",
                 callback=self._out_callback,
             )
-            stream.start()
+            self._start_stream(stream)
             return stream, self.OUTPUT_SAMPLE_RATE, "System Default Speaker"
         except Exception as e:
             raise RuntimeError(f"Could not open any speaker ({last_err or e})") from e
@@ -477,13 +489,17 @@ class PcAudioEngine:
                     self._out_chunks.popleft()
                     self._out_offset = 0
 
+            # Publish the final audible sample time before releasing the
+            # queue lock. The hardware can still have a full buffer to play.
+            if written:
+                latency = getattr(time_info, "outputBufferDacTime", 0.0) - getattr(time_info, "currentTime", 0.0)
+                self._last_speaker_ts = now + max(0.0, min(latency, 2.0)) + written / self._out_samplerate
             if written < frames:
                 out[written:] = 0
 
         if written > 0:
             norm = out[:written].astype(np.float32) / 32768.0
             self._last_speaker_rms = float(min(1.0, np.sqrt(np.mean(norm * norm)) * 3.2))
-            self._last_speaker_ts = now
             # The speaker meter must also flow when only the output stream
             # runs (output-only sessions have no mic callback to emit it).
             # Throttled on the shared timestamp, so mic + speaker
@@ -493,12 +509,18 @@ class PcAudioEngine:
                 self.on_amplitude(self._last_mic_rms, self._last_speaker_rms)
 
     def play_audio_chunk(self, pcm_bytes: bytes) -> None:
-        if not self._running or not pcm_bytes:
+        if not self._running or not pcm_bytes or len(pcm_bytes) % 2:
             return
         arr = np.frombuffer(pcm_bytes, dtype=np.int16)
         if len(arr) == 0:
             return
         with self._out_lock:
+            if not self._running or self._out_stream is None:
+                return
+            # Bound memory when a stalled audio driver stops draining PCM.
+            if (self._out_total_samples / self._out_samplerate
+                    + len(arr) / self.OUTPUT_SAMPLE_RATE > 60 or len(self._out_chunks) >= 4096):
+                return
             out_arr = self._out_resampler.process(arr, self.OUTPUT_SAMPLE_RATE, self._out_samplerate)
             if len(out_arr) == 0:
                 return
@@ -514,6 +536,7 @@ class PcAudioEngine:
             self._out_offset = 0
             self._out_total_samples = 0
             self._out_prebuffering = True
+            self._last_speaker_ts = 0.0
             self._out_resampler.reset()
 
     def stop(self) -> None:

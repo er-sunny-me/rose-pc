@@ -182,6 +182,33 @@ class _McpSessionBase:
         return self.request("prompts/get", {"name": name, "arguments": arguments or {}}, timeout=30.0) or {}
 
 
+_CMD_META_RE = re.compile(r"[&|;<>^%\r\n]")
+
+
+def _resolve_npm_cmd_shim(exe: str) -> Optional[List[str]]:
+    """Resolve a standard Windows npm `.cmd` shim to `[node.exe, entrypoint.js]` so cmd.exe is avoided."""
+    if not exe or not os.path.isfile(exe):
+        return None
+    try:
+        with open(exe, "r", encoding="utf-8", errors="replace") as f:
+            body = f.read(4096)
+    except OSError:
+        return None
+    m = re.search(r'"%(?:dp0|~dp0)%\\([^"]+\.(?:c?js|mjs))"', body, re.IGNORECASE)
+    if not m:
+        return None
+    rel_js = m.group(1).replace("/", os.sep).replace("\\", os.sep).lstrip("\\/")
+    base_dir = os.path.dirname(os.path.abspath(exe))
+    js_path = os.path.abspath(os.path.join(base_dir, rel_js))
+    if not os.path.isfile(js_path):
+        return None
+    local_node = os.path.join(base_dir, "node.exe")
+    node_exe = local_node if os.path.isfile(local_node) else (shutil.which("node.exe") or shutil.which("node"))
+    if not node_exe:
+        return None
+    return [node_exe, js_path]
+
+
 class _StdioMcpSession(_McpSessionBase):
     """Line-delimited JSON-RPC 2.0 client over stdio pipes."""
 
@@ -195,6 +222,8 @@ class _StdioMcpSession(_McpSessionBase):
         self._lock = threading.Lock()
         self._pending: Dict[int, Tuple[threading.Event, List[Any]]] = {}
         self._reader_thread: Optional[threading.Thread] = None
+        self._stderr_thread: Optional[threading.Thread] = None
+        self._stderr_tail: List[str] = []
         self._closed = False
 
     def _build_cmd(self) -> List[str]:
@@ -216,6 +245,11 @@ class _StdioMcpSession(_McpSessionBase):
         command = _expand_vars(self.command)
         exe = shutil.which(command) or os.path.expandvars(os.path.expanduser(command))
         if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
+            resolved = _resolve_npm_cmd_shim(exe)
+            if resolved is not None:
+                return [*resolved, *args]
+            if _CMD_META_RE.search(exe) or any(_CMD_META_RE.search(a) for a in args):
+                raise ValueError("Refusing unsafe cmd.exe metacharacters in MCP batch/cmd invocation.")
             return ["cmd", "/c", exe, *args]
         if os.name == "nt" and exe.lower().endswith(".ps1"):
             return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", exe, *args]
@@ -241,36 +275,58 @@ class _StdioMcpSession(_McpSessionBase):
             bufsize=1,
             creationflags=flags,
         )
-        self._reader_thread = threading.Thread(target=self._read_loop, daemon=True, name="RoseMcpStdioRead")
-        self._reader_thread.start()
-        # Negotiate newest-first; a server that rejects a version gets
-        # the next legacy revision offered on the same process.
-        last_error: Optional[Exception] = None
-        for version in MCP_LEGACY_VERSIONS:
-            try:
-                result = self.request(
-                    "initialize",
-                    {
-                        "protocolVersion": version,
-                        "capabilities": CLIENT_CAPABILITIES,
-                        "clientInfo": CLIENT_INFO,
-                    },
-                    timeout=timeout,
-                ) or {}
-                self.protocol_version = str(result.get("protocolVersion") or version)
-                self.server_info = result.get("serverInfo") or {}
-                self.capabilities = result.get("capabilities") or {}
-                self.mode = "legacy"
-                break
-            except Exception as exc:
-                last_error = exc
-                if self._proc is None or self._proc.poll() is not None:
+        try:
+            self._reader_thread = threading.Thread(target=self._read_loop, daemon=True, name="RoseMcpStdioRead")
+            self._reader_thread.start()
+            self._stderr_thread = threading.Thread(target=self._drain_stderr_loop, daemon=True, name="RoseMcpStdioErr")
+            self._stderr_thread.start()
+            # Negotiate newest-first; a server that rejects a version gets
+            # the next legacy revision offered on the same process.
+            last_error: Optional[Exception] = None
+            for version in MCP_LEGACY_VERSIONS:
+                try:
+                    result = self.request(
+                        "initialize",
+                        {
+                            "protocolVersion": version,
+                            "capabilities": CLIENT_CAPABILITIES,
+                            "clientInfo": CLIENT_INFO,
+                        },
+                        timeout=timeout,
+                    ) or {}
+                    self.protocol_version = str(result.get("protocolVersion") or version)
+                    self.server_info = result.get("serverInfo") or {}
+                    self.capabilities = result.get("capabilities") or {}
+                    self.mode = "legacy"
                     break
-        else:
-            raise RuntimeError(f"MCP initialize failed for all protocol versions: {last_error}")
-        if last_error is not None and not self.protocol_version:
-            raise RuntimeError(f"MCP initialize failed: {last_error}")
-        self.notify("notifications/initialized", {})
+                except Exception as exc:
+                    last_error = exc
+                    if self._proc is None or self._proc.poll() is not None:
+                        break
+            else:
+                raise RuntimeError(f"MCP initialize failed for all protocol versions: {last_error}")
+            if last_error is not None and not self.protocol_version:
+                raise RuntimeError(f"MCP initialize failed: {last_error}")
+            self.notify("notifications/initialized", {})
+        except Exception:
+            self.close()
+            raise
+
+    def _drain_stderr_loop(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stderr is None:
+            return
+        try:
+            for line in proc.stderr:
+                if self._closed:
+                    break
+                if line:
+                    with self._lock:
+                        self._stderr_tail.append(line)
+                        if len(self._stderr_tail) > 20:
+                            del self._stderr_tail[:-20]
+        except Exception:
+            pass
 
     def _read_loop(self) -> None:
         proc = self._proc
@@ -334,12 +390,8 @@ class _StdioMcpSession(_McpSessionBase):
             if not ev.wait(timeout):
                 raise TimeoutError(f"MCP request '{method}' timed out after {timeout}s.")
             if not box:
-                err_tail = ""
-                if proc.stderr is not None and proc.poll() is not None:
-                    try:
-                        err_tail = proc.stderr.read()[:400]
-                    except Exception:
-                        pass
+                with self._lock:
+                    err_tail = "".join(self._stderr_tail)[-400:]
                 raise RuntimeError(f"MCP server closed while running '{method}'. {err_tail}".strip())
             msg = box[0]
             if "error" in msg and msg["error"] is not None:
@@ -353,16 +405,30 @@ class _StdioMcpSession(_McpSessionBase):
     def close(self) -> None:
         self._closed = True
         proc = self._proc
+        reader = self._reader_thread
+        stderr_t = self._stderr_thread
         self._proc = None
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2.0)
-            except Exception:
+        self._reader_thread = None
+        self._stderr_thread = None
+        if proc is not None:
+            if proc.poll() is None:
                 try:
-                    proc.kill()
+                    proc.terminate()
+                    proc.wait(timeout=2.0)
                 except Exception:
-                    pass
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
+        for t, wt in ((reader, 1.0), (stderr_t, 0.5)):
+            if t is not None and t.is_alive() and t is not threading.current_thread():
+                t.join(timeout=wt)
 
 
 class _HttpMcpSession(_McpSessionBase):
@@ -834,6 +900,8 @@ class McpClientManager:
             except Exception:
                 pass
 
+        sess: Any = None
+        stored = False
         try:
             if cfg["transport"] == "http":
                 if not cfg["url"]:
@@ -852,6 +920,7 @@ class McpClientManager:
             tools = sess.list_tools()
             with self._lock:
                 self._sessions[sid] = sess
+                stored = True
                 self._tools_by_server[sid] = tools
                 self._states[sid] = {
                     "status": "connected", "error": "", "toolCount": len(tools),
@@ -876,6 +945,11 @@ class McpClientManager:
                 "overview": ov,
             }
         except Exception as exc:
+            if sess is not None and not stored:
+                try:
+                    sess.close()
+                except Exception:
+                    pass
             with self._lock:
                 self._tools_by_server.pop(sid, None)
                 prev = self._states.get(sid, {})

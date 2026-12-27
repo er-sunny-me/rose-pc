@@ -216,8 +216,16 @@
       const username = userField ? String(userField.value || "").trim() : "";
       const key = `${location.origin}|${username.toLowerCase()}`;
       const now = Date.now();
+      for (const [k, ts] of recent.entries()) {
+        if (now - ts >= 30000) recent.delete(k);
+      }
       if (now - (recent.get(key) || 0) < 30000) return;
       recent.set(key, now);
+      while (recent.size > 100) {
+        const oldestKey = recent.keys().next().value;
+        if (oldestKey === undefined) break;
+        recent.delete(oldestKey);
+      }
       chrome.runtime.sendMessage(
         {
           type: "rose_vault_save_candidate",
@@ -258,10 +266,13 @@
         button.getAttribute("aria-label") || ""
       }`.toLowerCase();
       const isSubmit = button.type === "submit";
+      const scope = button.form || document;
+      const hasPassword = Boolean(button.form && passwordFieldIn(button.form));
       const looksLikeLogin =
-        /sign\s*in|log\s*in|login|continue|next|submit/.test(label);
+        /\b(sign\s*in|log\s*in|login|signin)\b/.test(label) ||
+        (hasPassword && /\bsubmit\b/.test(label));
       if (!isSubmit && !looksLikeLogin) return;
-      capture(button.form || document);
+      capture(scope);
     },
     true
   );

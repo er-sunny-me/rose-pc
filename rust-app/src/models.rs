@@ -18,6 +18,7 @@ pub struct Snapshot {
     pub discovered_models: Vec<String>,
     pub discovered_inception_models: Vec<String>,
     pub settings: Value,
+    pub audio_devices: AudioDevices,
     pub telemetry: Telemetry,
     pub extension_bridge: ExtensionBridge,
     pub logs: Vec<LogEntry>,
@@ -45,7 +46,9 @@ pub struct WakeEvent {
 pub struct Telemetry {
     pub cpu_percent: f32,
     pub ram_percent: f32,
+    #[serde(rename = "ramUsedGB")]
     pub ram_used_gb: f32,
+    #[serde(rename = "ramTotalGB")]
     pub ram_total_gb: f32,
     pub battery_percent: Option<f32>,
     pub power_plugged: Option<bool>,
@@ -315,6 +318,7 @@ pub const SAVED_KEY_MASK: &str = "••••••••";
 
 #[derive(Debug, Clone, Default)]
 pub struct ModelSettingsDraft {
+    baseline: Value,
     pub initialized: bool,
     pub dirty: bool,
     pub api_key: String,
@@ -387,7 +391,7 @@ impl ModelSettingsDraft {
         };
         self.inception_api_key = Self::get_raw(s, "inception_api_key");
         self.inception_model_id = Self::get_str(s, "inception_model_id", "mercury-3");
-        self.mercury_reasoning_effort = Self::get_str(s, "mercury_reasoning_effort", "medium");
+        self.mercury_reasoning_effort = Self::get_str(s, "mercury_reasoning_effort", "high");
         self.gemini_text_model = Self::get_str(s, "gemini_text_model", "gemini-2.5-flash");
         self.nvidia_api_key = Self::get_raw(s, "nvidia_api_key");
         self.nvidia_model = Self::get_str(s, "nvidia_model", "z-ai/glm-5.3-flash");
@@ -413,9 +417,25 @@ impl ModelSettingsDraft {
         self.review_model = Self::get_str(s, "review_model", "auto");
         self.initialized = true;
         self.dirty = false;
+        self.baseline = self.form_values();
     }
 
     pub fn to_patch(&self) -> Value {
+        let mut changes = self.form_values();
+        if let Some(fields) = changes.as_object_mut() {
+            fields.retain(|key, value| self.baseline.get(key) != Some(value));
+        }
+        changes
+    }
+
+    pub fn acknowledge(&mut self, saved: &Value) {
+        if let (Some(base), Some(fields)) = (self.baseline.as_object_mut(), saved.as_object()) {
+            base.extend(fields.clone());
+        }
+        self.dirty = self.to_patch() != serde_json::json!({});
+    }
+
+    fn form_values(&self) -> Value {
         let mut map = serde_json::Map::new();
         let insert_str = |m: &mut serde_json::Map<String, Value>, k: &str, v: &str| {
             m.insert(k.to_string(), Value::String(v.trim().to_string()));
@@ -492,7 +512,12 @@ pub struct NewCronPayload {
     pub auto_execute: bool,
 }
 
-pub fn relative_time(epoch_sec: f64) -> String {
+pub fn normalize_epoch_sec(ts: f64) -> f64 {
+    if ts > 1e11 { ts / 1000.0 } else { ts }
+}
+
+pub fn relative_time(epoch_ts: f64) -> String {
+    let epoch_sec = normalize_epoch_sec(epoch_ts);
     if epoch_sec <= 0.0 {
         return String::new();
     }
@@ -510,4 +535,55 @@ pub fn relative_time(epoch_sec: f64) -> String {
     } else {
         format!("{}d ago", (diff / 86400.0).round() as u64)
     }
+}
+
+impl Snapshot {
+    pub fn voice_active(&self) -> bool {
+        self.live_connected || self.state == "connecting"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_one_field_preserves_other_panels_and_later_typing() {
+        let mut draft = ModelSettingsDraft::default();
+        draft.sync_from(&serde_json::json!({"api_key": SAVED_KEY_MASK, "voice_name": "Aoede"}));
+        assert_eq!(draft.to_patch(), serde_json::json!({}));
+        draft.voice_name = "Kore".into();
+        let sent = draft.to_patch();
+        assert_eq!(sent, serde_json::json!({"voice_name": "Kore"}));
+        draft.model_id = "new-model".into();
+        draft.acknowledge(&sent);
+        assert!(draft.dirty);
+        assert_eq!(draft.to_patch(), serde_json::json!({"model_id": "new-model"}));
+        draft.acknowledge(&draft.to_patch());
+        assert!(!draft.dirty);
+    }
+
+    #[test]
+    fn text_activity_is_not_a_live_microphone() {
+        let mut snapshot = Snapshot { state: "acting".into(), ..Default::default() };
+        assert!(!snapshot.voice_active());
+        snapshot.live_connected = true;
+        assert!(snapshot.voice_active());
+        snapshot.live_connected = false;
+        snapshot.state = "connecting".into();
+        assert!(snapshot.voice_active());
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AudioDevices {
+    pub inputs: Vec<AudioDevice>,
+    pub outputs: Vec<AudioDevice>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct AudioDevice {
+    pub label: String,
 }

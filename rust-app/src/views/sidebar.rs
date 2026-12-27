@@ -90,6 +90,7 @@ pub fn draw_sidebar(app: &mut RoseApp, ui: &mut Ui, logo_tex: Option<&TextureHan
     );
     if new_resp.clicked() {
         app.send_action(Action::NewSession);
+        app.page = Page::Chat;
     }
 
     ui.add_space(16.0);
@@ -120,15 +121,13 @@ pub fn draw_sidebar(app: &mut RoseApp, ui: &mut Ui, logo_tex: Option<&TextureHan
     );
     ui.add_space(6.0);
 
-    let sessions = app.sessions.clone();
-    let active_sid = app.active_session_id.clone();
     let avail_h = (ui.available_height() - 135.0).max(60.0);
     egui::ScrollArea::vertical()
         .id_salt("sidebar_sessions")
         .max_height(avail_h)
-        .show(ui, |ui| {
-            for s in sessions {
-                let is_active = app.page == Page::Chat && s.session_id == active_sid;
+        .show_rows(ui, 33.0, app.sessions.len(), |ui, visible| {
+            for s in &app.sessions[visible] {
+                let is_active = app.page == Page::Chat && s.session_id == app.active_session_id;
                 let (row_rect, row_resp) = ui.allocate_exact_size(Vec2::new(w, 33.0), Sense::click());
                 let bg = if is_active {
                     p.rose_tint

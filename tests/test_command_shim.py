@@ -14,7 +14,7 @@ import sys
 import tempfile
 import types
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -74,7 +74,7 @@ class ShimContentTests(unittest.TestCase):
         self.assertIn(r'"C:\Users\X\AppData\Local\Rose\app.py" %*', content)
 
     def test_posix_shim_execs_with_args(self):
-        content = shim_content("linux", "/home/x/.venv/bin/python", Path("/home/x/app.py"))
+        content = shim_content("linux", "/home/x/.venv/bin/python", PurePosixPath("/home/x/app.py"))
         self.assertTrue(content.startswith("#!/usr/bin/env bash"))
         self.assertIn('exec "/home/x/.venv/bin/python" "/home/x/app.py" "$@"', content)
 
@@ -88,9 +88,35 @@ class ShimContentTests(unittest.TestCase):
 
 class EnsurePosixTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.home = Path(self.tmp.name) / "home"
-        self.repo = Path(self.tmp.name) / "rose"
+        self.tmp = tempfile.TemporaryDirectory(dir="." if os.name == "nt" else None)
+        base = Path(self.tmp.name).absolute()
+        if os.name == "nt":
+            # POSIX PATH splits at ':'. A Windows drive letter would split
+            # our single test directory in two. NTFS also has no chmod +x,
+            # so emulate just that bit while retaining real file I/O.
+            base = base.relative_to(Path.cwd())
+            mode_bits = {}
+            real_stat = Path.stat
+            real_chmod = Path.chmod
+
+            def posix_stat(path, *args, **kwargs):
+                st = real_stat(path, *args, **kwargs)
+                if path in mode_bits:
+                    return os.stat_result((mode_bits[path], *st[1:]))
+                return st
+
+            def posix_chmod(path, mode, *args, **kwargs):
+                if path.name == "rose" and path.parent.name == "bin":
+                    mode_bits[path] = mode
+                else:
+                    real_chmod(path, mode, *args, **kwargs)
+
+            for name, fn in (("stat", posix_stat), ("chmod", posix_chmod)):
+                patcher = mock.patch.object(Path, name, fn)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+        self.home = base / "home"
+        self.repo = base / "rose"
         (self.repo / ".venv" / "bin").mkdir(parents=True)
         (self.repo / ".venv" / "bin" / "python").write_text("")
         (self.repo / "app.py").write_text("")

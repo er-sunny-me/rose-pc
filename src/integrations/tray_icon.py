@@ -4,7 +4,7 @@ from ctypes import wintypes
 import logging
 import os
 import threading
-import webbrowser
+from src.core.paths import NATIVE_EXE
 from typing import Any, Callable, Optional
 
 from src.core.paths import ASSETS_DIR
@@ -165,14 +165,18 @@ class RoseTrayIcon:
         self._thread.start()
         return True
 
-    def stop(self) -> None:
+    def stop(self, timeout: float = 2.0) -> None:
         self._running = False
         hwnd = self._hwnd
+        t = self._thread
         if hwnd and os.name == "nt":
             try:
                 _user32.PostMessageW(hwnd, WM_DESTROY, 0, 0)
             except Exception:
                 pass
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=timeout)
+        self._thread = None
 
     def _run_action_async(self, fn: Optional[Callable[[], Any]]) -> None:
         if callable(fn):
@@ -183,7 +187,7 @@ class RoseTrayIcon:
         if not menu:
             return
         try:
-            _user32.AppendMenuW(menu, MF_STRING, _ID_OPEN, "Open Rose Dashboard")
+            _user32.AppendMenuW(menu, MF_STRING, _ID_OPEN, "Open Rose")
             _user32.AppendMenuW(menu, MF_STRING, _ID_HUD, "Toggle 2D Rose HUD")
             _user32.AppendMenuW(menu, MF_STRING, _ID_VOICE, "Toggle Voice Live")
             _user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
@@ -201,7 +205,7 @@ class RoseTrayIcon:
                 None,
             )
             if cmd == _ID_OPEN:
-                self._run_action_async(lambda: webbrowser.open(self.dashboard_url))
+                self._run_action_async(lambda: os.startfile(str(NATIVE_EXE)))
             elif cmd == _ID_HUD:
                 self._run_action_async(self.on_toggle_hud)
             elif cmd == _ID_VOICE:
@@ -221,7 +225,7 @@ class RoseTrayIcon:
             if msg == WM_TRAYICON:
                 event = lparam & 0xFFFF
                 if event == WM_LBUTTONDBLCLK:
-                    self._run_action_async(lambda: webbrowser.open(self.dashboard_url))
+                    self._run_action_async(lambda: os.startfile(str(NATIVE_EXE)))
                 elif event == WM_RBUTTONUP:
                     self._show_menu(hwnd)
                 return 0
@@ -250,13 +254,19 @@ class RoseTrayIcon:
             0, class_name, "Rose Tray", 0, 0, 0, 0, 0, None, None, hinst, None
         )
         if not hwnd:
+            try:
+                _user32.UnregisterClassW(class_name, hinst)
+            except Exception:
+                pass
             self._running = False
             return
         self._hwnd = hwnd
 
         hicon = None
+        owns_icon = False
         if self.ico_path and os.path.isfile(self.ico_path):
             hicon = _user32.LoadImageW(None, self.ico_path, IMAGE_ICON, 0, 0, LR_LOADFROMFILE)
+            owns_icon = bool(hicon)
         if not hicon:
             hicon = _user32.LoadIconW(None, ctypes.cast(IDI_APPLICATION, wintypes.LPCWSTR))
 
@@ -270,9 +280,20 @@ class RoseTrayIcon:
         nid.szTip = "Rose AI Assistant (Double-click to open)"[:127]
         _shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
 
-        msg_struct = wintypes.MSG()
-        while self._running and _user32.GetMessageW(ctypes.byref(msg_struct), None, 0, 0) > 0:
-            _user32.TranslateMessage(ctypes.byref(msg_struct))
-            _user32.DispatchMessageW(ctypes.byref(msg_struct))
-        self._hwnd = None
-        self._running = False
+        try:
+            msg_struct = wintypes.MSG()
+            while self._running and _user32.GetMessageW(ctypes.byref(msg_struct), None, 0, 0) > 0:
+                _user32.TranslateMessage(ctypes.byref(msg_struct))
+                _user32.DispatchMessageW(ctypes.byref(msg_struct))
+        finally:
+            if owns_icon and hicon:
+                try:
+                    _user32.DestroyIcon(hicon)
+                except Exception:
+                    pass
+            try:
+                _user32.UnregisterClassW(class_name, hinst)
+            except Exception:
+                pass
+            self._hwnd = None
+            self._running = False

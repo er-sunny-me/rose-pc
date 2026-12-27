@@ -221,7 +221,7 @@ class BlindPasswordVault:
         username: str = "",
         email: str = "",
         password: str = "",
-        notes: str = "",
+        notes: Optional[str] = None,
         entry_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         clean_label = (label or "").strip()[:120]
@@ -236,7 +236,8 @@ class BlindPasswordVault:
         # Notes are encrypted too: users routinely park recovery codes /
         # 2FA hints there, and they previously sat in the DB as plaintext
         # while every other credential field was DPAPI-protected.
-        notes_enc = _protect_secret((notes or "").strip()[:300])
+        notes_provided = notes is not None
+        notes_enc = _protect_secret((notes or "").strip()[:300]) if notes_provided else ""
         now = now_utc_ms()
 
         with self.store._lock, self.store._connect() as conn:
@@ -247,6 +248,7 @@ class BlindPasswordVault:
                 ).fetchone()
                 if not existing:
                     return {"ok": False, "error": f"Vault entry #{entry_id} not found."}
+                final_notes = notes_enc if notes_provided else existing["notes"]
                 conn.execute(
                     """
                     UPDATE vault_credentials
@@ -267,7 +269,7 @@ class BlindPasswordVault:
                         e_enc,
                         p_enc,
                         p_enc,
-                        notes_enc,
+                        final_notes,
                         now,
                         int(entry_id),
                     ),
@@ -496,6 +498,7 @@ class BlindPasswordVault:
         username_filled = False
         password_filled = False
         used_method = "copy_paste"
+        copy_paste_used = False
 
         try:
             raw_email = _unprotect_secret(row["email_enc"])
@@ -545,8 +548,11 @@ class BlindPasswordVault:
                     browser_worked = False
 
             # 2. Blind Clipboard Copy-Paste into focused browser/app window (wipes clipboard right after!)
-            if not browser_worked or req_method == "copy_paste":
+            need_user_fallback = want_user and bool(user_secret) and not username_filled
+            need_pass_fallback = want_pass and bool(pass_secret) and not password_filled
+            if not browser_worked or req_method == "copy_paste" or need_user_fallback or need_pass_fallback:
                 used_method = "copy_paste"
+                copy_paste_used = True
                 if want_user and user_secret and not username_filled:
                     _paste_secret_blind(user_secret)
                     username_filled = True
@@ -576,12 +582,13 @@ class BlindPasswordVault:
                 "usernameFilled": username_filled,
                 "passwordFilled": password_filled,
                 "submitted": bool(auto_submit and (username_filled or password_filled)),
-                "clipboardWiped": True,
+                "clipboardWiped": copy_paste_used,
             }
         finally:
             user_secret = ""
             pass_secret = ""
-            try:
-                pyperclip.copy("")
-            except Exception:
-                pass
+            if copy_paste_used:
+                try:
+                    pyperclip.copy("")
+                except Exception:
+                    pass

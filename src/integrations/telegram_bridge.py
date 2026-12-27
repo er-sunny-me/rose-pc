@@ -1,4 +1,4 @@
-"""Telegram Remote PC Bridge: control Rose/Rose securely from Telegram with chat_id whitelist."""
+"""Telegram Remote PC Bridge: control Rose securely from Telegram with chat_id whitelist."""
 import base64
 import logging
 import re
@@ -153,8 +153,9 @@ class TelegramRemoteBridge:
     def handle_update(self, update: Dict[str, Any]) -> Dict[str, Any]:
         """Process one Telegram update dictionary deterministically."""
         upd_id = int(update.get("update_id") or 0)
-        if upd_id >= self._offset:
-            self._offset = upd_id + 1
+        with self._lock:
+            if upd_id >= self._offset:
+                self._offset = upd_id + 1
 
         msg = update.get("message") or update.get("edited_message")
         if not isinstance(msg, dict):
@@ -180,7 +181,7 @@ class TelegramRemoteBridge:
         low = text.lower()
         if low.startswith("/start") or low.startswith("/help"):
             reply = (
-                "Rose / Rose Remote Bridge Ready.\n"
+                "Rose Remote Bridge Ready.\n"
                 "Commands:\n"
                 "• /status — PC & agent status\n"
                 "• /screen — Live desktop screenshot\n"
@@ -230,6 +231,8 @@ class TelegramRemoteBridge:
                 res_txt = self._on_battle(goal)
                 self.send_text(chat_id, res_txt)
                 return {"ok": True, "action": "battle", "chatId": chat_id}
+            self.send_text(chat_id, "Provider Battle is unavailable right now.")
+            return {"ok": False, "action": "battle", "chatId": chat_id}
 
         prompt = text[5:].strip() if low.startswith("/ask ") else text
         reply_txt = self._on_prompt(prompt)
@@ -261,6 +264,15 @@ class TelegramRemoteBridge:
             if self._thread is not None and not self._thread.is_alive():
                 self._thread = None
 
+    def close(self, timeout: float = 3.0) -> None:
+        self.stop(timeout=timeout)
+        http = getattr(self, "_http", None)
+        if http is not None and hasattr(http, "close"):
+            try:
+                http.close()
+            except Exception:
+                pass
+
     def sync_with_settings(self) -> None:
         should_run = False
         try:
@@ -283,9 +295,11 @@ class TelegramRemoteBridge:
                 if not self._enabled_getter() or not self._token():
                     time.sleep(1.0)
                     continue
+                with self._lock:
+                    offset = self._offset
                 res = self._api(
                     "getUpdates",
-                    {"offset": self._offset, "timeout": 20, "allowed_updates": ["message", "edited_message"]},
+                    {"offset": offset, "timeout": 20, "allowed_updates": ["message", "edited_message"]},
                     timeout=30.0,
                 )
                 with self._lock:

@@ -17,7 +17,7 @@ pub fn draw_chat(app: &mut RoseApp, ui: &mut Ui) {
     let outer_w = ui.available_width();
     card_frame(&p).inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
         ui.set_width((outer_w - 36.0).max(240.0));
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let (ir, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
             ui.painter().rect_filled(ir, CornerRadius::same(10), p.rose_tint);
             icons::draw(ui.painter(), ir.shrink(8.0), Icon::Chat, p.rose);
@@ -39,7 +39,11 @@ pub fn draw_chat(app: &mut RoseApp, ui: &mut Ui) {
                 let sub = match voice_pending {
                     Some(true) => "Connecting PC mic & speakers…",
                     Some(false) => "Stopping voice session…",
-                    None if voice_active => "Voice session live · listening",
+                    None if !app.online => "Waiting for the local server",
+                    None if app.snapshot.state == "connecting" => "Connecting to voice…",
+                    None if voice_active && app.snapshot.muted => "Microphone muted",
+                    None if voice_active && app.snapshot.state == "speaking" => "Rose is speaking",
+                    None if voice_active => "Voice session active",
                     None => "Text chat ready · press Start voice to talk",
                 };
                 ui.label(
@@ -50,28 +54,31 @@ pub fn draw_chat(app: &mut RoseApp, ui: &mut Ui) {
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let narrow = outer_w < 540.0;
                 if voice_pill_button(ui, &p, voice_active, voice_pending, 34.0).clicked() {
                     app.request_toggle_voice();
                 }
                 if voice_active {
                     ui.add_space(6.0);
                     let muted = app.snapshot.muted;
-                    if ghost_btn(ui, &p, if muted { "Unmute" } else { "Mute mic" }, 34.0).clicked() {
+                    if ghost_btn(ui, &p, if muted { "Unmute" } else { "Mute" }, 34.0).clicked() {
                         app.send_action(Action::ToggleMute);
                     }
                 }
-                ui.add_space(6.0);
-                let state_lbl = if app.snapshot.state.is_empty() {
-                    "idle"
-                } else {
-                    app.snapshot.state.as_str()
-                };
-                status_badge(
-                    ui,
-                    state_lbl,
-                    if voice_active { p.good } else { p.text_muted },
-                    if voice_active { p.good_tint } else { p.hover },
-                );
+                if !narrow {
+                    ui.add_space(6.0);
+                    let state_lbl = if app.snapshot.state.is_empty() {
+                        "idle"
+                    } else {
+                        app.snapshot.state.as_str()
+                    };
+                    status_badge(
+                        ui,
+                        state_lbl,
+                        if voice_active { p.good } else { p.text_muted },
+                        if voice_active { p.good_tint } else { p.hover },
+                    );
+                }
             });
         });
     });
@@ -183,7 +190,7 @@ pub fn draw_chat(app: &mut RoseApp, ui: &mut Ui) {
                         let clean_text: String = entry
                             .text
                             .chars()
-                            .filter(|c| !('\u{2500}'..='\u{27BF}').contains(c) && !('\u{1F000}'..='\u{1FAFF}').contains(c))
+                            .filter(|&c| c == '\n' || c == '\r' || c == '\t' || !c.is_control())
                             .collect::<String>()
                             .trim()
                             .to_string();
@@ -243,7 +250,7 @@ pub fn draw_chat(app: &mut RoseApp, ui: &mut Ui) {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
                 if cam_resp.on_hover_text("Capture screen").clicked() {
-                    app.send_action(Action::CaptureScreenshot);
+                    app.send_action(Action::CaptureScreenshot(app.snapshot.workspace_root.clone()));
                 }
 
                 ui.add_space(6.0);
@@ -278,9 +285,7 @@ pub fn draw_chat(app: &mut RoseApp, ui: &mut Ui) {
                     send_clicked = sresp.clicked();
                 });
                 if (enter || send_clicked) && can_send {
-                    let msg = app.draft.trim().to_string();
-                    app.draft.clear();
-                    app.send_action(Action::SendChat(msg));
+                    app.submit_chat();
                 }
             });
         });

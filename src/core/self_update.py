@@ -53,6 +53,20 @@ def _head(repo: Path) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+def _unquote_git_path(path: str) -> str:
+    p = path.strip()
+    if len(p) >= 2 and p[0] == '"' and p[-1] == '"':
+        return p[1:-1].replace(r'\"', '"').replace(r"\\", "\\")
+    return p
+
+
+def _parse_porcelain_path(line: str) -> str:
+    raw_path = line[3:]
+    if ("R" in line[:2] or "C" in line[:2]) and " -> " in raw_path:
+        raw_path = raw_path.split(" -> ", 1)[1]
+    return _unquote_git_path(raw_path)
+
+
 def _dirty_files(repo: Path) -> List[str]:
     """Tracked files with local modifications — these block an update.
 
@@ -65,7 +79,7 @@ def _dirty_files(repo: Path) -> List[str]:
     r = _git(repo, "status", "--porcelain")
     if r.returncode != 0:
         return []
-    return [line[3:].strip() for line in r.stdout.splitlines()
+    return [_parse_porcelain_path(line) for line in r.stdout.splitlines()
             if line.strip() and not line.startswith("??")]
 
 
@@ -73,7 +87,7 @@ def _untracked_files(repo: Path) -> List[str]:
     r = _git(repo, "status", "--porcelain")
     if r.returncode != 0:
         return []
-    return [line[3:].strip() for line in r.stdout.splitlines()
+    return [_unquote_git_path(line[3:]) for line in r.stdout.splitlines()
             if line.startswith("??")]
 
 
@@ -277,6 +291,7 @@ def _spawn_replacement(argv: List[str], repo: Path, log_path: Path) -> bool:
     they spawn later.
     """
     for attempt, extra in enumerate((True, False)):
+        log_fh = None
         try:
             log_fh = open(log_path, "a", encoding="utf-8", errors="replace")
             kwargs: Dict[str, Any] = {
@@ -296,6 +311,12 @@ def _spawn_replacement(argv: List[str], repo: Path, log_path: Path) -> bool:
             return True
         except Exception as exc:  # noqa: BLE001 - logged, then retried plain
             _log_restart(log_path, f"spawn attempt {attempt + 1} failed: {exc!r}")
+        finally:
+            if log_fh is not None:
+                try:
+                    log_fh.close()
+                except Exception:
+                    pass
     return False
 
 
@@ -334,15 +355,21 @@ def schedule_restart(delay_seconds: float = 4.0) -> Dict[str, Any]:
     orig = sys.argv[1:]
     port = 8765
     for flag in ("--port", "--ws-port"):
-        if flag in orig:
-            i = orig.index(flag)
-            if i + 1 < len(orig):
-                argv += [flag, orig[i + 1]]
-                if flag == "--port":
-                    try:
-                        port = int(orig[i + 1])
-                    except ValueError:
-                        pass
+        val = None
+        for idx, arg in enumerate(orig):
+            if arg == flag and idx + 1 < len(orig):
+                val = orig[idx + 1]
+                break
+            if arg.startswith(flag + "="):
+                val = arg[len(flag) + 1:]
+                break
+        if val is not None:
+            argv += [flag, val]
+            if flag == "--port":
+                try:
+                    port = int(val)
+                except ValueError:
+                    pass
     if "--tray" in orig:
         argv.append("--tray")
     log_path = _restart_log_path(repo)

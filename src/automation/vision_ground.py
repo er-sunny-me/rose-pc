@@ -18,6 +18,7 @@ import urllib.request
 from typing import Any, Dict, Optional
 
 _MODEL = "gemini-2.5-flash"
+_MAX_VISION_RESPONSE_BYTES = 1_000_000
 _ENDPOINT = (
     "https://generativelanguage.googleapis.com/v1beta/models/"
     f"{_MODEL}:generateContent"
@@ -91,13 +92,22 @@ def locate(
             "generationConfig": {"temperature": 0.0, "maxOutputTokens": 200},
         }
     ).encode("utf-8")
-    url = f"{_ENDPOINT}?key={urllib.parse.quote(api_key)}"
     req = urllib.request.Request(
-        url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+        _ENDPOINT,
+        data=payload,
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
+        method="POST",
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            try:
+                raw_bytes = resp.read(_MAX_VISION_RESPONSE_BYTES)
+            except TypeError:
+                raw_bytes = resp.read()
+            data = json.loads((raw_bytes or b"").decode("utf-8"))
     except urllib.error.HTTPError as e:
         return {"ok": False, "error": f"Vision model HTTP {e.code}."}
     except (urllib.error.URLError, TimeoutError) as e:

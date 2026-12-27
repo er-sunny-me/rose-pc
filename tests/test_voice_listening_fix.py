@@ -47,12 +47,6 @@ from src.voice.audio_owner import (
 ROOT = Path(__file__).resolve().parents[1]
 APP = (ROOT / "src" / "app.py").read_text(encoding="utf-8")
 HUD = (ROOT / "src" / "integrations" / "desktop_hud.py").read_text(encoding="utf-8")
-APP_TSX = (ROOT / "web" / "src" / "App.tsx").read_text(encoding="utf-8")
-CONSOLE_TSX = (ROOT / "web" / "src" / "components" / "VoiceConsole.tsx").read_text(
-    encoding="utf-8"
-)
-
-
 def _method_body(source: str, name: str) -> str:
     match = re.search(rf"\n    def {name}\b.*?\n(?=\n    def |\Z)", source, re.S)
     assert match, f"method {name} not found"
@@ -152,18 +146,16 @@ class TestMuteAndDiagnostics(unittest.TestCase):
         self.assertIn("voice diag:", APP)
 
 
-class TestFrontendVoiceButtons(unittest.TestCase):
-    def test_home_toggle_keys_off_voice_activity(self):
-        self.assertIn(
-            'const voiceActive = liveConnected || state === "connecting"', APP_TSX
-        )
-        self.assertIn("liveConnected={voiceActive}", APP_TSX)
+class TestNativeVoiceButtons(unittest.TestCase):
+    def test_native_start_requests_pc_audio(self):
+        source = (ROOT / "rust-app/src/api.rs").read_text(encoding="utf-8")
+        self.assertIn('"allowPcAudio": true', source)
 
-    def test_console_live_button_ignores_text_task_state(self):
-        self.assertIn(
-            'const isActive = liveConnected || state === "connecting"', CONSOLE_TSX
-        )
-        self.assertNotIn('state !== "idle" && state !== "error"', CONSOLE_TSX)
+    def test_voice_controls_use_shared_state(self):
+        for name in ("dashboard", "chat", "panels"):
+            source = (ROOT / f"rust-app/src/views/{name}.rs").read_text(encoding="utf-8")
+            self.assertIn("app.request_toggle_voice()", source)
+            self.assertIn("app.is_voice_active()", source)
 
 
 if __name__ == "__main__":

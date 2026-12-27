@@ -273,7 +273,8 @@ class TestMultiAgentEngine(unittest.TestCase):
         # Background terminal notification feeds connected Gemini Live once
         backend = RosePcBackend.__new__(RosePcBackend)
         backend._lock = threading.RLock()
-        backend._notified_ma_runs = set()
+        from collections import deque
+        backend._notified_ma_runs = deque(maxlen=512)
         backend._ws_loop = None
         backend._ws_clients = set()
         backend._append_log = Mock()

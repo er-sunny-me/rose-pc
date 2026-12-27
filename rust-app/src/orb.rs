@@ -52,28 +52,34 @@ pub fn paint_rose_orb(painter: &Painter, rect: Rect, time_sec: f64, energy: f32)
     ];
     let num_waves = 22;
     let wave_segs = 90;
+    let chunk_size = wave_segs / 3;
+    let wave_cols: [Color32; 3] = [
+        gradient_color(&wave_stops, 0.5 / 3.0),
+        gradient_color(&wave_stops, 1.5 / 3.0),
+        gradient_color(&wave_stops, 2.5 / 3.0),
+    ];
     for i in 0..num_waves {
         let k = i as f32 / (num_waves - 1) as f32;
         let alpha = 0.075 + 0.14 * k.powf(4.5);
-        let mut pts = Vec::with_capacity(wave_segs + 1);
-        for s in 0..=wave_segs {
-            let u = (s as f32 / wave_segs as f32) * 2.0 - 1.0;
-            let x = cx + u * (w * 0.48);
-            let env = (-3.6 * u * u).exp() * (1.0 - (-90.0 * u * u).exp());
-            let y_norm = ((u * 10.0 - t + 3.0 * k).sin() * 0.46
-                + (17.0 * u + 2.0 * k + t).cos() * 0.34
-                + (k - 0.5) * (5.0 * u + t).sin() * 0.77)
-                * env;
-            let y = cy + y_norm * r * (0.78 + energy * 0.75);
-            pts.push(Pos2::new(x, y));
-        }
-        // Fade ribbon ends smoothly via 3 tinted spans
+        // Fade ribbon ends smoothly via 3 tinted spans without an extra intermediate Vec
         for chunk in 0..3 {
-            let i0 = chunk * (wave_segs / 3);
-            let i1 = if chunk == 2 { wave_segs } else { (chunk + 1) * (wave_segs / 3) };
+            let i0 = chunk * chunk_size;
+            let i1 = if chunk == 2 { wave_segs } else { (chunk + 1) * chunk_size };
             let end_fade = if chunk == 1 { 1.0 } else { 0.42 };
-            let col = with_alpha(gradient_color(&wave_stops, (chunk as f32 + 0.5) / 3.0), alpha * end_fade);
-            clip_painter.add(Shape::line(pts[i0..=i1].to_vec(), Stroke::new(0.85_f32, col)));
+            let col = with_alpha(wave_cols[chunk], alpha * end_fade);
+            let mut span = Vec::with_capacity(i1 - i0 + 1);
+            for s in i0..=i1 {
+                let u = (s as f32 / wave_segs as f32) * 2.0 - 1.0;
+                let x = cx + u * (w * 0.48);
+                let env = (-3.6 * u * u).exp() * (1.0 - (-90.0 * u * u).exp());
+                let y_norm = ((u * 10.0 - t + 3.0 * k).sin() * 0.46
+                    + (17.0 * u + 2.0 * k + t).cos() * 0.34
+                    + (k - 0.5) * (5.0 * u + t).sin() * 0.77)
+                    * env;
+                let y = cy + y_norm * r * (0.78 + energy * 0.75);
+                span.push(Pos2::new(x, y));
+            }
+            clip_painter.add(Shape::line(span, Stroke::new(0.85_f32, col)));
         }
     }
 
@@ -105,27 +111,32 @@ pub fn paint_rose_orb(painter: &Painter, rect: Rect, time_sec: f64, energy: f32)
 
     let layers = 64;
     let steps = 96;
+    let segs = 4;
+    let per = steps / segs;
+    let mut ring_pts = [Pos2::ZERO; 96];
+    let inv_steps = TAU / steps as f32;
+    let t_sin = t.sin();
     for i in 0..layers {
         let f = i as f32 / (layers - 1) as f32;
         let phi = f * TAU;
+        let phi_cos = phi.cos();
+        let phi_sin_scaled = 0.55 * phi.sin() + 0.1 * t_sin;
         let glow_pulse = (0.5 + 0.5 * (4.0 * phi + t).sin()).powf(4.0);
         let base_alpha = 0.16 + 0.28 * glow_pulse;
-        let mut pts = Vec::with_capacity(steps + 1);
-        for j in 0..steps {
-            let a = j as f32 * TAU / steps as f32;
-            let petal = 0.14 * (5.0 * a + 2.0 * phi + 0.45 * t.sin()).sin()
+        for (j, slot) in ring_pts.iter_mut().enumerate() {
+            let a = j as f32 * inv_steps;
+            let petal = 0.14 * (5.0 * a + 2.0 * phi + 0.45 * t_sin).sin()
                 + 0.065 * (3.0 * a - phi + t).cos();
-            let radius = r * (0.71 + 0.24 * phi.cos() + petal);
-            let angle = a + 0.55 * phi.sin() + 0.1 * t.sin();
-            pts.push(Pos2::new(cx + radius * angle.cos(), cy + radius * angle.sin()));
+            let radius = r * (0.71 + 0.24 * phi_cos + petal);
+            let angle = a + phi_sin_scaled;
+            *slot = Pos2::new(cx + radius * angle.cos(), cy + radius * angle.sin());
         }
         // Paint multi-color gradient segments along each silk loop
-        let segs = 4;
-        let per = steps / segs;
         for s in 0..segs {
             let start = s * per;
-            let mut slice: Vec<Pos2> = pts[start..(start + per)].to_vec();
-            slice.push(pts[(start + per) % steps]);
+            let mut slice = Vec::with_capacity(per + 1);
+            slice.extend_from_slice(&ring_pts[start..(start + per)]);
+            slice.push(ring_pts[(start + per) % steps]);
             let mid = slice[slice.len() / 2];
             let gx = ((mid.x - (cx - r)) / (2.0 * r) + (mid.y - (cy - r)) / (2.0 * r)) * 0.5;
             let col = with_alpha(gradient_color(&silk_stops, gx), base_alpha);

@@ -279,6 +279,10 @@ class WakeWordDetector:
             if not self._ensure_pipelines():
                 return None
 
+            if len(pcm_bytes) % 2:
+                pcm_bytes = pcm_bytes[:-1]
+            if not pcm_bytes:
+                return None
             incoming = np.frombuffer(pcm_bytes, dtype=np.int16)
             if len(incoming) == 0:
                 return None

@@ -115,7 +115,7 @@ pub fn ghost_btn(ui: &mut Ui, p: &Palette, label: &str, height: f32) -> egui::Re
         p.bg_elevated
     };
     let stroke_col = if resp.hovered() {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 45)
+        Color32::from_rgba_unmultiplied(p.text_primary.r(), p.text_primary.g(), p.text_primary.b(), 64)
     } else {
         p.border
     };

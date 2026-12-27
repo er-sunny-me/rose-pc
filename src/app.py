@@ -6,11 +6,13 @@ from datetime import datetime
 import hashlib
 from http import HTTPStatus
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import logging
 import mimetypes
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -21,7 +23,6 @@ import time
 import urllib.parse
 import urllib.request
 import uuid
-import webbrowser
 from typing import Any, Deque, Dict, List, Optional, Set, Tuple
 
 import psutil
@@ -88,7 +89,7 @@ from src.core.workspace_manager import (
     save_intelligence_snapshot_files,
 )
 
-from src.core.paths import AVATAR_2D_DIR, REPO_ROOT, WEB_DIST_DIR
+from src.core.paths import AVATAR_2D_DIR, REPO_ROOT, NATIVE_EXE
 from src.intelligence.compaction import TranscriptCompactor
 from src.intelligence.hooks import HookRegistry
 from src.intelligence.session_store import (
@@ -109,6 +110,8 @@ DEFAULT_WS_PORT = 8766
 # stricter 128 KiB limit of its own; every other POST route previously
 # read Content-Length bytes with no cap at all.
 MAX_HTTP_BODY_BYTES = 1_048_576
+MAX_STREAM_LOG_CHARS = 32_000
+MAX_RUNTIME_LOG_BYTES = 5 * 1024 * 1024
 
 
 def _now_label() -> str:
@@ -482,8 +485,39 @@ def _decrypt_settings_secrets(data):
 
 
 def dashboard_origins(port):
-    return {f"http://{host}:{p}" for host in ("localhost", "127.0.0.1")
-            for p in (port, 5173)}
+    return {f"http://{host}:{port}" for host in ("localhost", "127.0.0.1")}
+
+
+def _validate_provider_base_url(base_url: str, provider: str) -> Optional[str]:
+    """Validate a model-provider base URL before making an outbound request.
+
+    Returns an error string if invalid/blocked, or None if acceptable.
+    Loopback hosts are permitted only for the 'custom' provider (Ollama/LM Studio).
+    """
+    try:
+        parsed = urllib.parse.urlparse(base_url)
+    except Exception:
+        return "Invalid base URL."
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return "Base URL must use http:// or https://."
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return "Base URL must include a valid host."
+    if host in ("169.254.169.254", "metadata.google.internal"):
+        return "Base URL host is not allowed."
+    is_loopback = host == "localhost" or host.endswith(".localhost")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            return "Base URL host is not allowed."
+        if ip.is_loopback:
+            is_loopback = True
+    except ValueError:
+        pass
+    if is_loopback and provider != "custom":
+        return "Loopback base URL is only allowed for the custom provider."
+    return None
 
 
 class RosePcBackend:
@@ -529,12 +563,17 @@ class RosePcBackend:
         self._pending_wake_greeting: Optional[str] = None
 
         self._lock = threading.RLock()
+        self._text_lock = threading.RLock()
+        self._stream_tls = threading.local()
+        self._settings_load_failed = False
+        self._resume_timer: Optional[threading.Timer] = None
+        self._hotkey_listener: Any = None
         # Goal plans started from the dashboard (POST /api/intelligence/
         # plan_goal): plan_id -> record. The plan itself runs on a daemon
         # thread; the dashboard polls get_goal_plan for the report.
         self._goal_plans: Dict[str, Dict[str, Any]] = {}
         self._goal_plans_lock = threading.Lock()
-        self._notified_ma_runs: Set[str] = set()
+        self._notified_ma_runs = deque(maxlen=512)
         self._log_seq = 0
         self._logs: Deque[Dict[str, Any]] = deque(maxlen=300)
         # Dashboard chat survives restart: entries are persisted to disk
@@ -835,8 +874,13 @@ class RosePcBackend:
             if os.path.isfile(settings_path):
                 with open(settings_path, "r", encoding="utf-8") as f:
                     base = PcSettings.from_dict(_decrypt_settings_secrets(json.load(f)))
-        except Exception:
-            pass
+        except Exception as exc:
+            self._settings_load_failed = True
+            logger.error(
+                "Failed to load/parse settings file %s (%s). Using defaults in memory without overwriting the file; a .bak copy will be kept before any save.",
+                settings_path,
+                exc,
+            )
         return base.with_env_overrides()
 
     def _refresh_env_settings(self) -> None:
@@ -856,10 +900,24 @@ class RosePcBackend:
         data = _encrypt_settings_secrets(data)
         temp_name = None
         try:
+            if os.path.isfile(settings_path):
+                bak_path = settings_path + ".bak"
+                try:
+                    shutil.copy2(settings_path, bak_path)
+                except OSError as bak_exc:
+                    logger.warning("Could not create settings backup %s: %s", bak_path, bak_exc)
+                if getattr(self, "_settings_load_failed", False):
+                    corrupt_bak = settings_path + ".corrupt.bak"
+                    try:
+                        if not os.path.exists(corrupt_bak):
+                            shutil.copy2(settings_path, corrupt_bak)
+                    except OSError:
+                        pass
             with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=folder, delete=False) as f:
                 temp_name = f.name
                 json.dump(data, f, indent=2)
             os.replace(temp_name, settings_path)
+            self._settings_load_failed = False
         finally:
             if temp_name and os.path.exists(temp_name):
                 os.unlink(temp_name)
@@ -903,6 +961,8 @@ class RosePcBackend:
         if (
             prev.local_speaker_playback != effective.local_speaker_playback
             or prev.local_mic_input != effective.local_mic_input
+            or prev.input_device != effective.input_device
+            or prev.output_device != effective.output_device
             or prev.wake_word_enabled != effective.wake_word_enabled
         ):
             self._local_speaker_failed = False
@@ -2193,7 +2253,10 @@ class RosePcBackend:
         # A task running across an update restart must resume (or be
         # reported), never silently vanish (15 Dec 2026). Delayed a
         # few seconds so voice auto-resume / providers settle first.
-        threading.Timer(6.0, self._resume_interrupted_tasks).start()
+        resume_timer = threading.Timer(6.0, self._resume_interrupted_tasks)
+        resume_timer.daemon = True
+        self._resume_timer = resume_timer
+        resume_timer.start()
         self.cron_scheduler.start()
         self._start_global_hotkey()
         threading.Thread(target=self._amplitude_loop, daemon=True, name="RoseAmpLoop").start()
@@ -2312,6 +2375,10 @@ class RosePcBackend:
         provider = str(item.get("provider") or "")
         try:
             if provider == "gemini_live" and self.live_client.is_connected:
+                if self._live_task_id is not None:
+                    self.memory_store.update_task(
+                        self._live_task_id, "answered", "Superseded by a resumed live task."
+                    )
                 task_id = self.memory_store.create_task(
                     prompt, prompt=resume_prompt,
                     provider="gemini_live", resume_count=resume_count,
@@ -2334,8 +2401,9 @@ class RosePcBackend:
                 )
             else:
                 # Live task but voice is off now: route through the
-                # normal chat path so the work still finishes.
-                res = self.send_text(resume_prompt)
+                # normal chat path so the work still finishes, preserving
+                # resume_count to prevent infinite restart loops.
+                res = self.send_text(resume_prompt, resume_count=resume_count, log_user=False)
             if not res.get("ok"):
                 msg = (
                     "Restart wala kaam phir shuru nahi ho paya "
@@ -2404,6 +2472,17 @@ class RosePcBackend:
 
     def stop_all(self) -> None:
         self._running = False
+        resume_timer = getattr(self, "_resume_timer", None)
+        if resume_timer is not None:
+            resume_timer.cancel()
+            self._resume_timer = None
+        hotkey_listener = getattr(self, "_hotkey_listener", None)
+        if hotkey_listener is not None:
+            try:
+                hotkey_listener.stop()
+            except Exception:
+                pass
+            self._hotkey_listener = None
         if getattr(self, "execution", None):
             self.execution.close()
         if getattr(self, "telegram_bridge", None):
@@ -2415,7 +2494,7 @@ class RosePcBackend:
         if getattr(self, "extension_bridge", None) is not None:
             self.extension_bridge.detach()
         self.cron_scheduler.stop()
-        self.stop_session()
+        self.stop_session(force=True)
         if getattr(self, "intelligence", None) is not None:
             self.intelligence.stop()
         if getattr(self, "controller", None) is not None:
@@ -2601,6 +2680,8 @@ class RosePcBackend:
         clean_chunk = chunk.replace("\r", " ").replace("\n", " ")
         event_type = "log"
         target_entry: Optional[Dict[str, Any]] = None
+        with (getattr(self, "_text_lock", None) or nullcontext()):
+            session_id = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
         with self._lock:
             if other_attr:
                 setattr(self, other_attr, None)
@@ -2616,9 +2697,10 @@ class RosePcBackend:
                             and not clean_chunk[0].isspace()
                             and clean_chunk[0] not in ".,!?;:'\")]}%"
                         ):
-                            entry["text"] = f"{existing} {clean_chunk}"
+                            combined = f"{existing} {clean_chunk}"
                         else:
-                            entry["text"] = f"{existing}{clean_chunk}"
+                            combined = f"{existing}{clean_chunk}"
+                        entry["text"] = combined[:MAX_STREAM_LOG_CHARS]
                         target_entry = dict(entry)
                         event_type = "log_update"
                         break
@@ -2629,8 +2711,9 @@ class RosePcBackend:
                     "ts": _now_label(),
                     "atMs": int(time.time() * 1000),
                     "who": who,
-                    "text": clean_chunk.lstrip(),
+                    "text": clean_chunk.lstrip()[:MAX_STREAM_LOG_CHARS],
                     "kind": "chat",
+                    "sessionId": session_id,
                 }
                 self._logs.append(entry)
                 setattr(self, active_attr, entry["id"])
@@ -2658,7 +2741,7 @@ class RosePcBackend:
         with self._lock:
             if rid in self._notified_ma_runs:
                 return
-            self._notified_ma_runs.add(rid)
+            self._notified_ma_runs.append(rid)
         summary = str((rec.get("result") or {}).get("voiceSummary") or f"Status: {status}").strip()
         self._append_log("Multi-Agent", f"[{status}] {summary}", kind="system")
         if self.live_client.is_connected:
@@ -2858,6 +2941,7 @@ class RosePcBackend:
         if not force and now - self._chat_log_saved_at < 1.0:
             return
         self._chat_log_saved_at = now
+        tmp = None
         try:
             with self._lock:
                 entries = [
@@ -2871,9 +2955,15 @@ class RosePcBackend:
                 json.dump(entries, fh, ensure_ascii=False)
             os.replace(tmp, path)
         except Exception:
-            pass  # best-effort; chat must never break on a save fault
+            if tmp and os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass  # best-effort; chat must never break on a save fault
 
     def _append_log(self, who: str, text: str, kind: str = "chat") -> None:
+        with (getattr(self, "_text_lock", None) or nullcontext()):
+            session_id = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
         with self._lock:
             self._log_seq += 1
             entry = {
@@ -2886,9 +2976,7 @@ class RosePcBackend:
                 # Which conversation this line belongs to, so the
                 # dashboard sidebar can show/delete chats separately
                 # (entries saved before this have no stamp = "main").
-                "sessionId": getattr(
-                    self, "_active_text_session_id", DEFAULT_SESSION_ID
-                ),
+                "sessionId": session_id,
             }
             self._logs.append(entry)
         root = self.workspace_info.get("root") if isinstance(getattr(self, "workspace_info", None), dict) else None
@@ -2899,6 +2987,12 @@ class RosePcBackend:
     def get_snapshot(self) -> Dict[str, Any]:
         self._refresh_env_settings()
         env_ov = get_env_overrides()
+        with self._text_lock:
+            compaction_stats = self._compactor.get_stats()
+            text_session_id = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
+            text_messages_count = len(self._text_history)
+            text_restored = getattr(self, "_session_restored", False)
+            text_saved_at = getattr(self, "_session_saved_at", None)
         with self._lock:
             return {
                 "state": self.state,
@@ -2924,6 +3018,8 @@ class RosePcBackend:
                     "nvidia_api_key": "nvidia_api_key" in env_ov,
                     "cloudflare_api_key": "cloudflare_api_key" in env_ov,
                     "zai_api_key": "zai_api_key" in env_ov,
+                    "telegram_bot_token": "telegram_bot_token" in env_ov,
+                    "agent_link_token": "agent_link_token" in env_ov,
                 },
                 "providerStatus": self.get_provider_models_status(force=False),
                 "availableVoices": AVAILABLE_VOICES,
@@ -2961,12 +3057,12 @@ class RosePcBackend:
                 "activeOutput": self.audio_engine.active_output_label,
                 "logs": list(self._logs),
                 "commands": list(getattr(self, "_commands", ())),
-                "compaction": self._compactor.get_stats(),
+                "compaction": compaction_stats,
                 "textSession": {
-                    "sessionId": getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID),
-                    "restored": getattr(self, "_session_restored", False),
-                    "messages": len(self._text_history),
-                    "savedAt": getattr(self, "_session_saved_at", None),
+                    "sessionId": text_session_id,
+                    "restored": text_restored,
+                    "messages": text_messages_count,
+                    "savedAt": text_saved_at,
                     "resetMode": str(getattr(self.settings, "session_reset_mode", "manual") or "manual"),
                     "resetAtHour": getattr(self.settings, "session_reset_at_hour", 4),
                     "resetIdleMinutes": getattr(self.settings, "session_reset_idle_minutes", 0),
@@ -3114,23 +3210,27 @@ class RosePcBackend:
             store = getattr(self, "_session_store", None)
             if store is None:
                 return
-            active = session_id or getattr(
-                self, "_active_text_session_id", DEFAULT_SESSION_ID
-            )
+            with self._text_lock:
+                active = session_id or getattr(
+                    self, "_active_text_session_id", DEFAULT_SESSION_ID
+                )
             state = store.load(active)
             if not state:
                 return
-            compactor = getattr(self, "_compactor", None)
-            if compactor is not None:
-                compactor.restore_state(state.get("compactor") or {})
-            self._text_history = list(state.get("history") or [])
-            self._active_text_session_id = active
-            self._session_restored = True
+            with self._text_lock:
+                compactor = getattr(self, "_compactor", None)
+                if compactor is not None:
+                    compactor.restore_state(state.get("compactor") or {})
+                self._text_history = list(state.get("history") or [])
+                self._active_text_session_id = active
+                self._session_restored = True
+                msg_count = len(self._text_history)
+                comp_count = compactor.compactions if compactor is not None else 0
             logger.info(
                 "Restored text session %s: %d messages, %d prior compactions",
                 active,
-                len(self._text_history),
-                compactor.compactions if compactor is not None else 0,
+                msg_count,
+                comp_count,
             )
         except Exception:
             logger.exception("Text session restore failed; starting with empty history")
@@ -3141,15 +3241,21 @@ class RosePcBackend:
         turn goes on."""
         try:
             store = getattr(self, "_session_store", None)
-            compactor = getattr(self, "_compactor", None)
-            if store is None or compactor is None:
+            if store is None:
                 return
-            if store.save(
-                history=list(self._text_history),
-                compactor=compactor.export_state(),
-                session_id=getattr(
+            with self._text_lock:
+                compactor = getattr(self, "_compactor", None)
+                if compactor is None:
+                    return
+                history_snap = list(self._text_history)
+                compactor_state = compactor.export_state()
+                session_id = getattr(
                     self, "_active_text_session_id", DEFAULT_SESSION_ID
-                ),
+                )
+            if store.save(
+                history=history_snap,
+                compactor=compactor_state,
+                session_id=session_id,
             ):
                 self._session_saved_at = time.time()
         except Exception:
@@ -3166,7 +3272,8 @@ class RosePcBackend:
         except Exception:
             logger.exception("Text session list failed")
             sessions = []
-        active = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
+        with self._text_lock:
+            active = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
         for entry in sessions:
             entry["active"] = entry.get("sessionId") == active
         return {
@@ -3190,14 +3297,16 @@ class RosePcBackend:
             store = getattr(self, "_session_store", None)
             if store is None:
                 return {"ok": False, "error": "Session store unavailable"}
-            previous = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
+            with self._text_lock:
+                previous = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
             label = (label or "").strip() or None
             self._persist_text_session()
             session_id = store.create_session()
-            self._active_text_session_id = session_id
-            self._text_history = []
-            self._compactor = TranscriptCompactor()
-            self._session_restored = False
+            with self._text_lock:
+                self._active_text_session_id = session_id
+                self._text_history = []
+                self._compactor = TranscriptCompactor()
+                self._session_restored = False
             self._persist_text_session()
             if label:
                 store.rename_session(session_id, label)
@@ -3244,7 +3353,8 @@ class RosePcBackend:
             ).strip().lower()
             if mode not in ("daily", "idle"):
                 return None
-            active = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
+            with self._text_lock:
+                active = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
             state = store.load(active)
             if state is None:
                 return None
@@ -3287,7 +3397,8 @@ class RosePcBackend:
             store = getattr(self, "_session_store", None)
             if store is None:
                 return {"ok": False, "error": "Session store unavailable"}
-            active = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
+            with self._text_lock:
+                active = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
             if session_id == active:
                 return {"ok": True, "sessionId": active, "alreadyActive": True}
             if not store.session_exists(session_id):
@@ -3296,18 +3407,20 @@ class RosePcBackend:
             if state is None:
                 return {"ok": False, "error": f"Unknown session {session_id!r}"}
             self._persist_text_session()
-            self._compactor = TranscriptCompactor()
-            self._compactor.restore_state(state.get("compactor") or {})
-            self._text_history = list(state.get("history") or [])
-            self._active_text_session_id = session_id
-            self._session_restored = True
-            self._session_saved_at = state.get("updatedAt")
+            with self._text_lock:
+                self._compactor = TranscriptCompactor()
+                self._compactor.restore_state(state.get("compactor") or {})
+                self._text_history = list(state.get("history") or [])
+                self._active_text_session_id = session_id
+                self._session_restored = True
+                self._session_saved_at = state.get("updatedAt")
+                msg_count = len(self._text_history)
             logger.info(
                 "Switched text session to %s: %d messages",
                 session_id,
-                len(self._text_history),
+                msg_count,
             )
-            return {"ok": True, "sessionId": session_id, "messages": len(self._text_history)}
+            return {"ok": True, "sessionId": session_id, "messages": msg_count}
         except Exception as exc:
             logger.exception("Text session switch failed")
             return {"ok": False, "error": str(exc)}
@@ -3337,15 +3450,16 @@ class RosePcBackend:
             store = getattr(self, "_session_store", None)
             if store is None:
                 return {"ok": False, "error": "Session store unavailable"}
-            active = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
-            if session_id == active:
-                # The active session can always be cleared, even before
-                # its first save — the in-memory turn is the session.
-                self._text_history = []
-                self._compactor = TranscriptCompactor()
-                self._session_restored = False
-                self._session_saved_at = None
-            elif not store.session_exists(session_id):
+            with self._text_lock:
+                active = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
+                if session_id == active:
+                    # The active session can always be cleared, even before
+                    # its first save — the in-memory turn is the session.
+                    self._text_history = []
+                    self._compactor = TranscriptCompactor()
+                    self._session_restored = False
+                    self._session_saved_at = None
+            if session_id != active and not store.session_exists(session_id):
                 return {"ok": False, "error": f"Unknown session {session_id!r}"}
             if store.delete_session(session_id):
                 logger.info("Deleted text session %s", session_id)
@@ -3375,22 +3489,33 @@ class RosePcBackend:
         replay the checkpoint pair + the kept tail. Never raises — a
         compaction fault leaves the history untouched and the turn goes on.
         """
-        compactor = getattr(self, "_compactor", None)
+        with self._text_lock:
+            compactor = getattr(self, "_compactor", None)
+            history_snap = list(self._text_history)
+            session_id = getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID)
         if compactor is None:
-            return list(self._text_history)
+            return history_snap
         try:
-            if compactor.needs_compaction(self._text_history):
-                tokens_before = compactor.history_tokens(self._text_history)
+            if compactor.needs_compaction(history_snap):
+                tokens_before = compactor.history_tokens(history_snap)
                 self._dispatch_hook(
                     "session:compact:before",
-                    {"tokensBefore": tokens_before, "messages": len(self._text_history)},
+                    {"tokensBefore": tokens_before, "messages": len(history_snap)},
                 )
-                outcome = compactor.compact(self._text_history, self._summarize_history)
+                outcome = compactor.compact(history_snap, self._summarize_history)
                 if outcome["compacted"]:
-                    self._text_history = outcome["history"]
-                    # The checkpoint changed — persist it with the tail,
-                    # so a restart rebuilds from the new summary.
-                    self._persist_text_session()
+                    updated_same_session = False
+                    with self._text_lock:
+                        if (
+                            getattr(self, "_active_text_session_id", DEFAULT_SESSION_ID) == session_id
+                            and getattr(self, "_compactor", None) is compactor
+                        ):
+                            self._text_history = outcome["history"]
+                            updated_same_session = True
+                    if updated_same_session:
+                        # The checkpoint changed — persist it with the tail,
+                        # so a restart rebuilds from the new summary.
+                        self._persist_text_session()
                     logger.info(
                         "Compacted text history: %d messages -> %d kept, %d tokens -> %d (%s)",
                         outcome["droppedMessages"] + outcome["keptMessages"],
@@ -3412,20 +3537,27 @@ class RosePcBackend:
                         "reason": outcome["reason"],
                     },
                 )
-            return compactor.replay_messages(self._text_history)
+            with self._text_lock:
+                current_history = list(self._text_history)
+                current_compactor = getattr(self, "_compactor", None)
+            if current_compactor is None:
+                return current_history
+            return current_compactor.replay_messages(current_history)
         except Exception:
             logger.exception("Text-history compaction failed; continuing with full history")
-            return list(self._text_history)
+            with self._text_lock:
+                return list(self._text_history)
 
     def _append_text_history(self, user_text: str, reply: str) -> None:
         """Append one exchange to the text history. The hard cap (24
         messages) is only a safety net — compaction at the next request
         boundary is the normal way history shrinks, so old turns become
         a summary instead of silently vanishing (the old ``[-8:]`` cut)."""
-        self._text_history.append({"role": "user", "content": user_text})
-        self._text_history.append({"role": "assistant", "content": reply})
-        if len(self._text_history) > 24:
-            self._text_history = self._text_history[-24:]
+        with self._text_lock:
+            self._text_history.append({"role": "user", "content": user_text})
+            self._text_history.append({"role": "assistant", "content": reply})
+            if len(self._text_history) > 24:
+                self._text_history = self._text_history[-24:]
         # Persist the turn, so a restart keeps the conversation (and
         # the next boot restores it instead of starting empty).
         self._persist_text_session()
@@ -3608,7 +3740,7 @@ class RosePcBackend:
                          "message": "Esc-Esc: Rose stopped."})
         self.stop_session()
 
-    def stop_session(self, preserve_error: bool = False) -> Dict[str, Any]:
+    def stop_session(self, preserve_error: bool = False, force: bool = False) -> Dict[str, Any]:
         self.controller.request_stop("Stopped by user")
         self.controller.approval.cancel()
         with self._lock:
@@ -3618,8 +3750,9 @@ class RosePcBackend:
                     self.memory_store.update_task(task_id, "cancelled", "Removed before starting.")
                 self._pending_tasks.clear()
                 self._publish_tasks()
-                self._set_state("acting", "Stopping after the current operation...")
-                return {"ok": True, "stopping": True}
+                if not force:
+                    self._set_state("acting", "Stopping after the current operation...")
+                    return {"ok": True, "stopping": True}
         self._set_voice_resume(False)
         self._pending_wake_greeting = None
         self._audio_owner = None
@@ -3669,7 +3802,9 @@ class RosePcBackend:
         self._broadcast_state()
         return {"ok": True, "muted": muted}
 
-    def send_text(self, text: str) -> Dict[str, Any]:
+    def send_text(
+        self, text: str, resume_count: int = 0, log_user: bool = True
+    ) -> Dict[str, Any]:
         self._refresh_env_settings()
         clean = (text or "").strip()
         if not clean:
@@ -3679,7 +3814,8 @@ class RosePcBackend:
         # old session's history. "/new <label>" names the new session.
         if clean.lower() == "/new" or clean.lower().startswith("/new "):
             label = clean[4:].strip() or None
-            self._append_log("You", clean, kind="chat")
+            if log_user:
+                self._append_log("You", clean, kind="chat")
             res = self.new_text_session(label)
             if res.get("ok"):
                 self._append_log(
@@ -3698,7 +3834,8 @@ class RosePcBackend:
         if getattr(self.settings, "instant_commands_enabled", True):
             instant = self.controller.run_instant_command(clean)
             if instant is not None:
-                self._append_log("You", clean, kind="chat")
+                if log_user:
+                    self._append_log("You", clean, kind="chat")
                 label = instant.get("label") or instant.get("tool", "")
                 if instant.get("ok"):
                     self._append_log("Action", f"✓ {label} (instant)",
@@ -3719,11 +3856,18 @@ class RosePcBackend:
         self._dispatch_hook("message:received", {"text": clean, "mode": mode})
         if self.live_client.is_connected:
             self._new_voice_request()
-            self._append_log("You", clean, kind="chat")
+            if log_user:
+                self._append_log("You", clean, kind="chat")
+            # Finalize any previous live task before overwriting _live_task_id.
+            if self._live_task_id is not None:
+                self.memory_store.update_task(
+                    self._live_task_id, "answered", "Superseded by a new live message."
+                )
             # Record before sending: if Rose updates/restarts mid-turn,
             # startup resume picks this up instead of forgetting it.
             task_id = self.memory_store.create_task(
-                clean, prompt=clean, provider="gemini_live"
+                clean, prompt=clean, provider="gemini_live",
+                resume_count=resume_count,
             )
             self.memory_store.update_task(task_id, "running")
             self._live_task_id = task_id
@@ -3749,17 +3893,21 @@ class RosePcBackend:
                 self.settings, text_provider
             ):
                 return {"ok": False, "error": resolved.missing()}
-            return self._run_text_task(clean, text_provider)
+            return self._run_text_task(
+                clean, text_provider, resume_count=resume_count, log_user=log_user
+            )
         if non_voice and non_voice != "mercury":
             # CLI / orchestrator routes keep their existing path.
-            return self._run_provider_chat_task(clean, non_voice)
+            return self._run_provider_chat_task(
+                clean, non_voice, resume_count=resume_count, log_user=log_user
+            )
         if not self.settings.use_inception_for_non_voice or not self.settings.inception_api_key.strip():
             # Mercury is the chosen default and it is off/unconfigured:
             # say so (old behaviour) instead of silently switching brain.
             # Fallback is for a chosen provider FAILING, not for quietly
             # replacing an unconfigured default.
             return {"ok": False, "error": "Enable Mercury or choose another Non-Voice provider (Gemini, OpenAI, OpenRouter, Custom, OpenCode CLI, Codex Auth) in Settings → Model & API."}
-        return self._run_inception_task(clean)
+        return self._run_inception_task(clean, resume_count=resume_count, log_user=log_user)
 
     def _run_provider_chat_task(
         self, text: str, provider_key: str,
@@ -3832,8 +3980,12 @@ class RosePcBackend:
                     return {"ok": True}
         return {"ok": False, "error": "Task is no longer queued."}
 
-    def _run_inception_task(self, text: str) -> Dict[str, Any]:
-        return self._run_text_task(text, "mercury")
+    def _run_inception_task(
+        self, text: str, resume_count: int = 0, log_user: bool = True
+    ) -> Dict[str, Any]:
+        return self._run_text_task(
+            text, "mercury", resume_count=resume_count, log_user=log_user
+        )
 
     def _run_text_task(
         self, text: str, provider_id: str,
@@ -4011,10 +4163,19 @@ class RosePcBackend:
             outcome = "Sent to live session"
         else:
             cron_provider = self._chosen_text_provider_id() or "mercury"
+            provider_label = (
+                "Mercury"
+                if cron_provider == "mercury"
+                else TEXT_PROVIDER_PRESETS[cron_provider].label
+            )
             result = self._run_text_task(
                 f"[Scheduled task] {title}: {instr}", cron_provider
             )
-            outcome = "Submitted to Mercury" if result.get("ok") else "Submission failed"
+            outcome = (
+                f"Submitted to {provider_label}"
+                if result.get("ok")
+                else "Submission failed"
+            )
         self.memory_store.record_cron_run(job["id"], outcome)
         # Run 87: outcome event (Run 85 limitation (46) fixed) — the
         # record point is the only place the REAL outcome is known:
@@ -4362,7 +4523,7 @@ def make_http_handler(backend: RosePcBackend):
                     200,
                     {
                         "ok": True,
-                        "app": "rose-pc-web",
+                        "app": "rose-pc",
                         "wsPort": backend.ws_port,
                         "repoRoot": str(REPO_ROOT),
                         "pid": os.getpid(),
@@ -4664,6 +4825,10 @@ def make_http_handler(backend: RosePcBackend):
                 self._execution_request(path, body)
                 return
 
+            if not isinstance(body, dict):
+                self._send_json(400, {"ok": False, "error": "Expected a JSON object"})
+                return
+
             if path == "/api/settings":
                 current = backend.settings.to_dict()
                 current.update({k: v for k, v in body.items()
@@ -4824,6 +4989,10 @@ def make_http_handler(backend: RosePcBackend):
                 if not target_base:
                     self._send_json(400, {"ok": False, "error": "Set Base URL first."})
                     return
+                url_err = _validate_provider_base_url(target_base, provider)
+                if url_err:
+                    self._send_json(400, {"ok": False, "error": url_err})
+                    return
                 if provider != "custom" and not key:
                     self._send_json(400, {"ok": False, "error": f"Enter {provider} API Key first."})
                     return
@@ -4918,15 +5087,14 @@ def make_http_handler(backend: RosePcBackend):
                     )
                     return
                 inp = str(body.get("inputDevice", backend.settings.input_device) or "auto")
-                outp = str(body.get("outputDevice", backend.settings.output_device) or "auto")
                 peaks: List[float] = []
                 probe = PcAudioEngine(
                     on_mic_chunk=lambda _b: None,
                     on_amplitude=lambda m, _s: peaks.append(float(m)),
                 )
                 try:
-                    probe.start(input_device=inp, output_device=outp)
-                    time.sleep(0.5)
+                    probe.start_input(input_device=inp)
+                    time.sleep(1.0)
                     label = probe.active_input_label
                     sr = probe._in_samplerate
                 except Exception as e:
@@ -5661,52 +5829,10 @@ def make_http_handler(backend: RosePcBackend):
             if req_path == "/api" or req_path.startswith("/api/"):
                 self._send_json(404, {"ok": False, "error": "Not found"})
                 return
-            if not os.path.isdir(WEB_DIST_DIR):
-                payload = json.dumps({
-                    "ok": True,
-                    "ui": "rust",
-                    "message": "Rose API server running. Web dashboard UI has been removed; use the native Rust desktop app (rust-app/target/release/Rose.exe).",
-                }).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
-                return
-
-            rel = urllib.parse.unquote(req_path.lstrip("/")) or "index.html"
-            candidate = os.path.abspath(os.path.join(WEB_DIST_DIR, rel))
-            dist_abs = os.path.abspath(WEB_DIST_DIR)
-            # Segment-aware containment: a plain startswith(dist_abs) also
-            # admits siblings like web/dist_evil/ when rel contains "..".
-            try:
-                inside_dist = os.path.commonpath([candidate, dist_abs]) == dist_abs
-            except ValueError:
-                inside_dist = False
-            if not inside_dist or not os.path.isfile(candidate):
-                candidate = os.path.join(dist_abs, "index.html")
-
-            ctype, _ = mimetypes.guess_type(candidate)
-            if candidate.endswith(".js") or candidate.endswith(".mjs"):
-                ctype = "application/javascript; charset=utf-8"
-            elif candidate.endswith(".css"):
-                ctype = "text/css; charset=utf-8"
-            elif not ctype:
-                ctype = "application/octet-stream"
-
-            with open(candidate, "rb") as f:
-                data = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            if candidate.endswith(".html"):
-                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-                self.send_header("Pragma", "no-cache")
-                self.send_header("Expires", "0")
-            elif rel.startswith("assets/"):
-                self.send_header("Cache-Control", "public, max-age=31536000, immutable")
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+            if req_path == "/":
+                self._send_json(200, {"ok": True, "ui": "rust", "message": "Open Rose.exe for the desktop app."})
+            else:
+                self._send_json(404, {"ok": False, "error": "Not found"})
 
     return RoseHttpHandler
 
@@ -5771,9 +5897,19 @@ async def _run_ws_server(backend: RosePcBackend) -> None:
                 if isinstance(msg, dict) and str(msg.get("type") or "").startswith("extension_"):
                     if msg.get("type") == "extension_hello":
                         is_extension = True
+                        stop_owned = False
+                        cleared_owner = False
                         with backend._lock:
                             backend._ws_clients.discard(ws)
                             backend._ws_client_roles.pop(ws, None)
+                            if backend._audio_owner is ws:
+                                backend._audio_owner = None
+                                cleared_owner = True
+                                stop_owned = not backend._local_mic_active()
+                        if stop_owned:
+                            backend.stop_session()
+                        elif cleared_owner:
+                            backend._broadcast_state()
                         backend.extension_bridge.attach(ws, backend._ws_loop, msg)
                         await ws.send(json.dumps({"type": "extension_ack", "ok": True}))
                     else:
@@ -5841,6 +5977,37 @@ def _stop_running_instance(port: int, info: Dict[str, Any]) -> bool:
     pid = info.get("pid")
     if not isinstance(pid, int) or pid <= 0 or pid == os.getpid():
         return False
+    # Try a graceful stop request first and wait briefly before forcing kill.
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/session/stop",
+            data=b"{}",
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=1.0):
+            pass
+    except Exception:
+        pass
+    try:
+        if sys.platform == "win32":
+            # Gentle close first (no /F, no /T).
+            subprocess.run(
+                ["taskkill", "/PID", str(pid)],
+                capture_output=True,
+                timeout=5,
+                check=False,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
+    grace_deadline = time.time() + 2.5
+    while time.time() < grace_deadline:
+        if not _is_already_running(port):
+            return True
+        time.sleep(0.2)
     try:
         if sys.platform == "win32":
             # NO /T here: during self-update the replacement process is a
@@ -5855,7 +6022,7 @@ def _stop_running_instance(port: int, info: Dict[str, Any]) -> bool:
                 creationflags=subprocess.CREATE_NO_WINDOW,
             )
         else:
-            os.kill(pid, signal.SIGTERM)
+            os.kill(pid, signal.SIGKILL)
     except Exception:
         return False
     deadline = time.time() + 5.0
@@ -5873,7 +6040,13 @@ def _ensure_stdio_streams() -> None:
     try:
         logs_dir = get_workspace_paths()["agent_logs_dir"]
         os.makedirs(logs_dir, exist_ok=True)
-        log_file = open(os.path.join(logs_dir, "rose_runtime.log"), "a", encoding="utf-8", errors="replace")
+        log_path = os.path.join(logs_dir, "rose_runtime.log")
+        try:
+            if os.path.isfile(log_path) and os.path.getsize(log_path) > MAX_RUNTIME_LOG_BYTES:
+                os.replace(log_path, log_path + ".1")
+        except OSError:
+            pass
+        log_file = open(log_path, "a", encoding="utf-8", errors="replace")
         if sys.stdout is None:
             sys.stdout = log_file
         if sys.stderr is None:
@@ -5888,13 +6061,20 @@ def _ensure_stdio_streams() -> None:
 
 def main() -> None:
     _ensure_stdio_streams()
-    parser = argparse.ArgumentParser(description="Rose PC Web Agent")
+    parser = argparse.ArgumentParser(description="Rose PC API")
     parser.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT)
     parser.add_argument("--ws-port", type=int, default=DEFAULT_WS_PORT)
     parser.add_argument("--no-browser", action="store_true")
     parser.add_argument("--tray", action="store_true", help="Show Windows system tray icon for silent desktop app mode")
     parser.add_argument("--replace", action="store_true", help="Stop an older running Rose instance on this port before starting")
     args = parser.parse_args()
+
+    # Rose.exe starts its private API server with --no-browser.
+    if not args.no_browser and not args.replace and args.port == DEFAULT_HTTP_PORT:
+        if not NATIVE_EXE.is_file():
+            parser.error("Build Rose first with run_gema_pc.bat or cargo build --release --manifest-path rust-app/Cargo.toml")
+        subprocess.Popen([str(NATIVE_EXE)], cwd=REPO_ROOT)
+        return
 
     url = f"http://127.0.0.1:{args.port}"
     running_info = _get_running_instance(args.port)
@@ -5904,14 +6084,12 @@ def main() -> None:
         else:
             other_root = str(running_info.get("repoRoot") or "").strip()
             other_pid = running_info.get("pid")
-            print(f"Rose PC Web Agent already running at {url}")
+            print(f"Rose PC API already running at {url}")
             if other_root and os.path.normcase(os.path.abspath(other_root)) != os.path.normcase(os.path.abspath(str(REPO_ROOT))):
                 print(f"Running instance path: {other_root} (PID {other_pid or 'unknown'}).")
                 print(f"Current folder is {REPO_ROOT}. Pass --replace or quit the old tray instance to use this folder's .env.")
             elif not running_info.get("hasGeminiKey"):
                 print("Note: The running instance has no GEMINI_API_KEY loaded; restart it or pass --replace after editing .env.")
-            if not args.no_browser and os.path.isdir(WEB_DIST_DIR):
-                webbrowser.open(url)
             return
 
     backend = RosePcBackend(http_port=args.port, ws_port=args.ws_port)
@@ -5925,7 +6103,7 @@ def main() -> None:
     ws_thread.start()
 
     httpd = ThreadingHTTPServer(("127.0.0.1", args.port), make_http_handler(backend))
-    print(f"Rose PC Web Agent running at {url} (WS: ws://127.0.0.1:{args.ws_port})")
+    print(f"Rose PC API running at {url} (WS: ws://127.0.0.1:{args.ws_port})")
 
     tray = None
     if args.tray:
@@ -5941,9 +6119,6 @@ def main() -> None:
             tray.start()
         except Exception:
             tray = None
-
-    if not args.no_browser and os.path.isdir(WEB_DIST_DIR):
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
     try:
         httpd.serve_forever()

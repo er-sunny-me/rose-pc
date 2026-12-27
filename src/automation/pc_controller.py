@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -26,7 +27,7 @@ import pyautogui
 import pyperclip
 from PIL import Image
 import src.automation.agent_caller as agent_caller
-from src.core.approval import ApprovalAudit, ApprovalDialog, needs_approval, sanitize_args
+from src.core.approval import ApprovalAudit, ApprovalDialog, is_sensitive_read_path, needs_approval, sanitize_args
 import src.automation.research_helper as research_helper
 from src.automation.browser_provider import BrowserProvider
 from src.core.click_overlay import AgentControlBanner, ClickHighlightOverlay
@@ -1331,6 +1332,7 @@ class PcController:
         self._start_apps_ts = 0.0
         self._ocr_lock = threading.Lock()
         self._ocr_proc: Optional[subprocess.Popen] = None
+        self._ocr_out_q: Optional["queue.Queue[Optional[str]]"] = None
         self._activated_skills: set[str] = set()
         # Skills v2 allowed-tools scope: set only by explicit use_skill.
         # None = unrestricted (no active skill, or skill declares no list).
@@ -1562,15 +1564,66 @@ class PcController:
             errors="replace",
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
+        proc = self._ocr_proc
+        out_q: "queue.Queue[Optional[str]]" = queue.Queue()
+        self._ocr_out_q = out_q
+
+        def _drain_ocr_stdout() -> None:
+            try:
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        out_q.put(line)
+            except Exception:
+                pass
+            finally:
+                out_q.put(None)
+
+        def _drain_ocr_stderr() -> None:
+            try:
+                if proc.stderr is not None:
+                    for _line in proc.stderr:
+                        pass
+            except Exception:
+                pass
+
+        threading.Thread(target=_drain_ocr_stdout, daemon=True, name="RoseOcrStdout").start()
+        threading.Thread(target=_drain_ocr_stderr, daemon=True, name="RoseOcrStderr").start()
         return self._ocr_proc
+
+    def _reset_ocr_worker(self) -> None:
+        proc = self._ocr_proc
+        self._ocr_proc = None
+        self._ocr_out_q = None
+        if proc is not None:
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=1.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            for pipe in (proc.stdin, proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        pass
 
     def _run_ocr_on_image_file(self, image_path: str, left_off: int = 0, top_off: int = 0) -> Dict[str, Any]:
         with self._ocr_lock:
             proc = self._ensure_ocr_worker()
-            assert proc.stdin is not None and proc.stdout is not None
+            out_q = self._ocr_out_q
+            assert proc.stdin is not None and out_q is not None
             proc.stdin.write(image_path + "\n")
             proc.stdin.flush()
-            raw = proc.stdout.readline().strip()
+            try:
+                line = out_q.get(timeout=20.0)
+            except queue.Empty:
+                self._reset_ocr_worker()
+                return {"ok": False, "error": "OCR worker timed out"}
+            raw = (line or "").strip()
         if not raw:
             return {"ok": False, "error": "Empty OCR worker response"}
         try:
@@ -1764,12 +1817,7 @@ class PcController:
             img.save(tmp_path, format="PNG")
             return self._run_ocr_on_image_file(tmp_path, left_off=left_off, top_off=top_off)
         except Exception as e:
-            if self._ocr_proc is not None:
-                try:
-                    self._ocr_proc.kill()
-                except Exception:
-                    pass
-                self._ocr_proc = None
+            self._reset_ocr_worker()
             return {"ok": False, "error": str(e)}
         finally:
             if tmp_path and os.path.exists(tmp_path):
@@ -2522,6 +2570,7 @@ class PcController:
         # Skills v2 allowed-tools gate: inside an explicitly activated
         # skill scope, tools outside allowed-tools need user approval
         # (any level except full_access, where the user chose no popups).
+        preapproved_sig = None
         if (
             self._active_skill_allowed is not None
             and name not in self._active_skill_allowed
@@ -2533,8 +2582,6 @@ class PcController:
                                              remember=level in ("balanced", "full_auto"))
                 self.audit.record(level or "skill_scope", name, args, decision,
                                   reason=f"outside allowed-tools of skill {self._active_skill_name}")
-                if decision == "approved":
-                    self._preapproved.add(self._approval_signature(name, args))
                 if decision != "approved":
                     return {
                         "ok": False,
@@ -2546,33 +2593,38 @@ class PcController:
                                  f"allowed-tools and approval was {decision.replace('_', ' ')}. Action did not run.",
                         "doNotClaimDone": True,
                     }
-        # MCP annotation policy: readOnlyHint tools skip approval;
-        # destructiveHint tools always ask (except full_access).
-        if name.startswith("mcp__") and self.mcp_manager is not None:
-            policy = self.mcp_manager.tool_policy(name)
-            level = self.approval_level() if self.approval_level else ("balanced" if self.confirm_sensitive() else None)
-            if policy.get("readOnly"):
-                res = self.mcp_manager.call_tool(name, args)
-                if isinstance(res, dict):
-                    self._maybe_attach_domain_skill(name, res)
-                return res
-            if policy.get("destructive") and level != "full_access":
-                decision = self.approval.ask(name, args, self.on_progress,
-                                             remember=level in ("balanced", "full_auto"))
-                self.audit.record(level or "mcp_destructive", name, args, decision,
-                                  reason="MCP destructiveHint annotation")
-                if decision == "approved":
-                    self._preapproved.add(self._approval_signature(name, args))
-                if decision != "approved":
-                    return {"ok": False, "declined": True, "approval": decision,
-                            "error": f"Destructive MCP tool '{name}' was not approved "
-                                     f"({decision.replace('_', ' ')}). Action did not run.",
-                            "doNotClaimDone": True}
-                res = self.mcp_manager.call_tool(name, args)
-                if isinstance(res, dict):
-                    self._maybe_attach_domain_skill(name, res)
-                return res
-        res = self._execute_inner(name, args)
+                preapproved_sig = self._approval_signature(name, args)
+                self._preapproved.add(preapproved_sig)
+        try:
+            # MCP annotation policy: readOnlyHint tools skip approval except
+            # under strict "ask" mode; destructiveHint tools always ask
+            # (except full_access).
+            if name.startswith("mcp__") and self.mcp_manager is not None:
+                policy = self.mcp_manager.tool_policy(name)
+                level = self.approval_level() if self.approval_level else ("balanced" if self.confirm_sensitive() else None)
+                if policy.get("readOnly") and level != "ask":
+                    res = self.mcp_manager.call_tool(name, args)
+                    if isinstance(res, dict):
+                        self._maybe_attach_domain_skill(name, res)
+                    return res
+                if policy.get("destructive") and level != "full_access":
+                    decision = self.approval.ask(name, args, self.on_progress,
+                                                 remember=level in ("balanced", "full_auto"))
+                    self.audit.record(level or "mcp_destructive", name, args, decision,
+                                      reason="MCP destructiveHint annotation")
+                    if decision != "approved":
+                        return {"ok": False, "declined": True, "approval": decision,
+                                "error": f"Destructive MCP tool '{name}' was not approved "
+                                         f"({decision.replace('_', ' ')}). Action did not run.",
+                                "doNotClaimDone": True}
+                    res = self.mcp_manager.call_tool(name, args)
+                    if isinstance(res, dict):
+                        self._maybe_attach_domain_skill(name, res)
+                    return res
+            res = self._execute_inner(name, args)
+        finally:
+            if preapproved_sig is not None:
+                self._preapproved.discard(preapproved_sig)
         if isinstance(res, dict) and name != "use_skill":
             self._maybe_attach_domain_skill(name, res)
             # Usage feedback: outcomes inside an active skill scope feed
@@ -3033,34 +3085,45 @@ class PcController:
 
             if name == "list_directory":
                 raw_path = str(args.get("path", ".") or ".").strip()
+                ws_root = get_workspace_paths()["root"]
                 if raw_path in ("", "."):
-                    path = get_workspace_paths()["root"]
+                    path = ws_root
                 elif not os.path.isabs(os.path.expanduser(raw_path)):
-                    path = os.path.join(get_workspace_paths()["root"], raw_path)
+                    path = os.path.join(ws_root, raw_path)
                 else:
                     path = os.path.expanduser(raw_path)
+                guard_err = self._check_fs_access(path, ws_root)
+                if guard_err:
+                    return {"ok": False, "blocked": True, "error": guard_err}
+                resolved = os.path.realpath(path)
                 items = []
-                for entry in os.scandir(path):
+                for entry in os.scandir(resolved):
                     items.append({"name": entry.name, "isDir": entry.is_dir()})
                 return {"ok": True, "path": os.path.abspath(path), "items": items[:100]}
 
             if name == "read_file":
                 raw_path = str(args.get("path", "") or "").strip()
+                ws_paths = get_workspace_paths()
                 expanded = os.path.expanduser(raw_path)
                 if raw_path and not os.path.isabs(expanded):
-                    cand_gen = os.path.join(get_workspace_paths()["generated_files_dir"], raw_path)
-                    cand_root = os.path.join(get_workspace_paths()["root"], raw_path)
+                    cand_gen = os.path.join(ws_paths["generated_files_dir"], raw_path)
+                    cand_root = os.path.join(ws_paths["root"], raw_path)
                     path = cand_gen if os.path.exists(cand_gen) else cand_root
                 else:
                     path = expanded
+                guard_err = self._check_fs_access(path, ws_paths["root"], is_relative=bool(raw_path and not os.path.isabs(expanded)))
+                if guard_err:
+                    return {"ok": False, "blocked": True, "error": guard_err}
                 with open(path, "r", encoding="utf-8", errors="replace") as f:
                     return {"ok": True, "path": path, "content": f.read(12000)}
 
             if name == "write_file":
                 raw_path = str(args.get("path", "") or "").strip()
+                ws_paths = get_workspace_paths()
                 expanded = os.path.expanduser(raw_path)
-                if raw_path and not os.path.isabs(expanded):
-                    ws_files = get_workspace_paths()["generated_files_dir"]
+                is_rel = bool(raw_path and not os.path.isabs(expanded))
+                if is_rel:
+                    ws_files = ws_paths["generated_files_dir"]
                     os.makedirs(ws_files, exist_ok=True)
                     path = os.path.join(ws_files, raw_path)
                 else:
@@ -3074,6 +3137,9 @@ class PcController:
                                 "ok": False,
                                 "error": f"User directory '{user_root}' does not exist on this PC. Pass a relative filename (e.g. 'notes.txt') to save in Rose_AI_Workspace.",
                             }
+                guard_err = self._check_fs_access(path, ws_paths["root"], is_relative=is_rel)
+                if guard_err:
+                    return {"ok": False, "blocked": True, "error": guard_err}
                 parent = os.path.dirname(os.path.abspath(path))
                 if parent:
                     os.makedirs(parent, exist_ok=True)
@@ -3712,7 +3778,7 @@ class PcController:
                     contenders=contenders,
                 )
                 status = str(run_rec.get("status") or "")
-                is_ok = status in ("COMPLETED", "RUNNING", "PARTIAL")
+                is_ok = status in ("COMPLETED", "RUNNING")
                 return {
                     "ok": is_ok,
                     "verified": status == "COMPLETED",
@@ -4067,8 +4133,43 @@ class PcController:
                 pass
         return decls
 
+    @staticmethod
+    def _check_fs_access(path: str, ws_root: str, is_relative: bool = False) -> Optional[str]:
+        if not path:
+            return "Path is required."
+        resolved = os.path.realpath(path)
+        norm = resolved.lower().replace("\\", "/")
+        if is_sensitive_read_path(resolved) or any(
+            seg in norm + "/" for seg in ("/.ssh/", "/.gnupg/", "/.aws/")
+        ):
+            return f"Access to sensitive path '{os.path.basename(resolved) or resolved}' is blocked."
+
+        def _is_under_root(candidate: str, root: str) -> bool:
+            try:
+                r_real = os.path.realpath(root)
+                return os.path.commonpath([candidate, r_real]) == r_real
+            except ValueError:
+                return False
+
+        if is_relative:
+            if not _is_under_root(resolved, ws_root):
+                return f"Relative path escapes workspace root: {path!r}"
+            return None
+
+        allowed_roots = [
+            ws_root,
+            os.path.expanduser("~"),
+            tempfile.gettempdir(),
+            os.getcwd(),
+        ]
+        if not any(_is_under_root(resolved, r) for r in allowed_roots if r):
+            return f"Access outside workspace/user directories is blocked: {path!r}"
+        return None
+
     def close(self) -> None:
-        """Close persistent PowerShell sessions, MCP servers, and overlay cleanly."""
+        """Close persistent PowerShell sessions, OCR worker, Esc watcher, MCP servers, and overlay cleanly."""
+        self.stop_esc_watcher()
+        self._reset_ocr_worker()
         with self._ps_lock:
             sessions = list(self._ps_sessions.values())
             self._ps_sessions.clear()
@@ -4136,7 +4237,7 @@ class PcController:
             "    $reqFile = $reqs[0]\n"
             "    try {\n"
             "      $req = Get-Content -Path $reqFile.FullName -Raw -Encoding UTF8 | ConvertFrom-Json\n"
-            "      try { $Host.UI.RawUI.WindowTitle = \"Rose Terminal [$__sessName] > $($req.preview)\" } catch {}\n"
+            "      try { $safePrev = [string]$req.preview -replace '[\\r\\n$`\"'']', ' '; $Host.UI.RawUI.WindowTitle = \"Rose Terminal [$__sessName] > $safePrev\" } catch {}\n"
             "      try {\n"
             "        $mPath = [Environment]::GetEnvironmentVariable('Path', 'Machine')\n"
             "        $uPath = [Environment]::GetEnvironmentVariable('Path', 'User')\n"
@@ -4862,7 +4963,7 @@ class PcController:
         done_file = os.path.join(sess_dir, f"done_{job_id}.txt")
         req_tmp = os.path.join(sess_dir, f"req_{job_id}.json.tmp")
         req_file = os.path.join(sess_dir, f"req_{job_id}.json")
-        preview = (cmd.splitlines()[0] if cmd else "PowerShell").replace('"', "'")[:70]
+        preview = re.sub(r"[\r\n$`\"']+", " ", (cmd.splitlines()[0] if cmd else "PowerShell")).strip()[:70]
 
         with open(cmd_file, "w", encoding="utf-8") as cf:
             cf.write(cmd + "\n")
@@ -4907,9 +5008,11 @@ class PcController:
             sess["last_job"] = job
             self._ps_jobs[job_id] = job
             if len(self._ps_jobs) > 40:
-                oldest = next(iter(self._ps_jobs))
-                if not self._ps_jobs[oldest].get("running"):
-                    self._ps_jobs.pop(oldest, None)
+                for k in list(self._ps_jobs.keys()):
+                    if len(self._ps_jobs) <= 40:
+                        break
+                    if not self._ps_jobs[k].get("running"):
+                        self._ps_jobs.pop(k, None)
 
         os.replace(req_tmp, req_file)
 
@@ -4992,7 +5095,7 @@ class PcController:
             script_path = os.path.join(tmp_dir, "run.ps1")
             log_path = os.path.join(tmp_dir, "out.log")
             exit_path = os.path.join(tmp_dir, "code.txt")
-            title_preview = (cmd.splitlines()[0] if cmd else "PowerShell").replace('"', "'")[:70]
+            title_preview = re.sub(r"[\r\n$`\"']+", " ", (cmd.splitlines()[0] if cmd else "PowerShell")).strip()[:70]
             cmd_banner = cmd.replace("'", "''")
             banner_line = f"Write-Host 'PS> {cmd_banner}' -ForegroundColor Cyan\n" if visible else ""
             ps_script = (

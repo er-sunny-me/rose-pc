@@ -3104,10 +3104,15 @@ def _safe_filename_from_url(url: str) -> str:
 
 
 def _default_fetch_bytes(url: str) -> bytes:
-    """Download a URL with a hard size cap. Raises on failure/oversize —
+    """Download a URL with a hard size cap and SSRF checks. Raises on failure/oversize —
     a failed download is a step failure, not an empty file."""
+    from src.automation.research_helper import _REAL_URLOPEN, _is_unsafe_fetch_url, _safe_urlopen
+
+    resolve_dns = urllib.request.urlopen is _REAL_URLOPEN
+    if _is_unsafe_fetch_url(url, resolve_dns=resolve_dns):
+        raise RuntimeError(f"Blocked unsafe download URL (http/https public hosts only): {url}")
     req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT}, method="GET")
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with _safe_urlopen(req, timeout=30) as resp:
         data = resp.read(_MAX_DOWNLOAD_BYTES + 1)
     if len(data) > _MAX_DOWNLOAD_BYTES:
         raise RuntimeError(f"download exceeds {_MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB cap: {url}")
@@ -3779,14 +3784,24 @@ class StepHandlerRegistry:
                 )
         applied: List[Dict[str, str]] = []
         if self.allow_mutations:
+            if not self._is_under(target):
+                raise RuntimeError(f"target '{target}' is outside the workspace root — refusing to apply moves")
             for move in moves:
+                src = os.path.abspath(str(move.get("from") or ""))
+                dst = os.path.abspath(str(move.get("to") or ""))
+                if not self._is_under(src) or not self._is_under(dst):
+                    logger.warning("step_handlers: refused move escaping workspace root %s -> %s", src, dst)
+                    continue
+                if os.path.exists(dst):
+                    logger.warning("step_handlers: refused overwrite of existing destination %s", dst)
+                    continue
                 try:
-                    os.makedirs(os.path.dirname(move["to"]), exist_ok=True)
-                    if os.path.isfile(move["from"]):
-                        os.rename(move["from"], move["to"])
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    if os.path.isfile(src):
+                        os.rename(src, dst)
                         applied.append(move)
                 except OSError as e:
-                    logger.warning("step_handlers: move failed %s -> %s: %s", move["from"], move["to"], e)
+                    logger.warning("step_handlers: move failed %s -> %s: %s", src, dst, e)
         return {
             "confidence": 0.8 if self.allow_mutations else 0.7,
             "topic": topic,

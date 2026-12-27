@@ -120,7 +120,7 @@ pub fn draw_agents(app: &mut RoseApp, ui: &mut Ui) {
         if tasks.is_empty() {
             empty_state(ui, &p, Icon::Tasks, "No recent tasks", "Tasks executed by Rose will appear here.");
         }
-        for t in tasks.iter().rev().take(25) {
+        for t in tasks.iter().take(25) {
             card_frame(&p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -422,7 +422,6 @@ pub fn draw_memory(app: &mut RoseApp, ui: &mut Ui) {
         .snapshot
         .memories
         .iter()
-        .rev()
         .filter(|m| {
             filter.is_empty()
                 || m.content.to_lowercase().contains(&filter)
@@ -577,32 +576,54 @@ pub fn draw_voice(app: &mut RoseApp, ui: &mut Ui) {
     let live = app.is_voice_active();
     let pending = app.voice_pending.map(|(t, _)| t);
 
+    let voice_provider = app
+        .snapshot
+        .settings
+        .get("voice_provider")
+        .and_then(|v| v.as_str())
+        .unwrap_or("gemini_live");
+    let voice_subtitle = if voice_provider == "openai_realtime" {
+        "OpenAI Realtime (Testing) · PC mic & speaker session, wake word, and voice profile"
+    } else {
+        "Gemini Live · PC mic & speaker session, wake word, and voice persona"
+    };
+    let voice_title = if voice_provider == "openai_realtime" {
+        "Voice settings · OpenAI Realtime"
+    } else {
+        "Voice settings · Gemini Live"
+    };
     page_header(
         ui,
         &p,
         Icon::Voice,
-        "Voice settings",
-        "Control live PC mic & speaker session, wake word, and voice persona",
+        voice_title,
+        voice_subtitle,
     );
     ui.add_space(16.0);
 
+    egui::ScrollArea::vertical().id_salt("voice_scroll").show(ui, |ui| {
+        let inner = (ui.available_width() - 40.0).max(220.0);
     card_frame(&p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+        ui.set_width(inner);
         section_label(ui, &p, "Live voice session");
         ui.add_space(10.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
+                ui.set_max_width(if inner < 600.0 { inner } else { inner - 260.0 });
                 ui.label(
-                    RichText::new("Real-time Gemini Live (PC mic & speakers)")
+                    RichText::new("PC microphone and speakers")
                         .font(FontId::proportional(14.0))
                         .strong()
                         .color(p.text_primary),
                 );
                 ui.label(
                     RichText::new(match pending {
-                        Some(true) => "Opening microphone & connecting to Gemini Live…",
+                        Some(true) => "Opening microphone and connecting…",
                         Some(false) => "Stopping session cleanly…",
+                        None if app.snapshot.state == "connecting" => "Connecting to voice…",
+                        None if live && app.snapshot.muted => "Microphone muted",
                         None if live => "Session active — speak naturally to Rose",
+                        None if !app.online => "Waiting for the local server",
                         None => "Ready — click Start voice to begin",
                     })
                     .font(FontId::proportional(12.2))
@@ -626,14 +647,66 @@ pub fn draw_voice(app: &mut RoseApp, ui: &mut Ui) {
 
     ui.add_space(12.0);
     card_frame(&p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
+        ui.set_width(inner);
+        section_label(ui, &p, "Audio devices");
+        ui.add_space(8.0);
+        let can_change = app.online && !live && pending.is_none() && !app.testing_mic;
+        for (key, title, devices) in [
+            ("input_device", "Microphone", &app.snapshot.audio_devices.inputs),
+            ("output_device", "Speakers", &app.snapshot.audio_devices.outputs),
+        ] {
+            let current = app.snapshot.settings.get(key).and_then(|v| v.as_str())
+                .filter(|v| !v.is_empty()).unwrap_or("auto");
+            let mut selected = current;
+            let display = if current == "auto" { "Automatic" }
+                else if devices.iter().any(|d| d.label == current) { current }
+                else { "Device unavailable · choose another" };
+            ui.label(RichText::new(title).size(12.5).color(p.text_secondary));
+            ui.add_enabled_ui(can_change, |ui| {
+                egui::ComboBox::from_id_salt(key).width(inner).truncate()
+                    .selected_text(display).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut selected, "auto", "Automatic");
+                        for device in devices {
+                            ui.selectable_value(&mut selected, device.label.as_str(), &device.label);
+                        }
+                    });
+            });
+            if selected != current {
+                app.send_action(Action::PatchSettings {
+                    patch: serde_json::json!({ (key): selected }),
+                    toast: format!("{title} preference saved"),
+                });
+            }
+            ui.add_space(6.0);
+        }
+        ui.horizontal_wrapped(|ui| {
+            let testing = app.testing_mic;
+            let test = ui.add_enabled(can_change && !app.snapshot.pc_wake_active,
+                egui::Button::new(if testing { "Speak now…" } else { "Test microphone" })
+                    .min_size(Vec2::new(128.0, 32.0)).corner_radius(CornerRadius::same(8)));
+            if test.clicked() {
+                app.testing_mic = true;
+                let input = app.snapshot.settings.get("input_device").and_then(|v| v.as_str()).unwrap_or("auto");
+                app.send_action(Action::TestMicrophone(input.to_owned()));
+            }
+            let hint = if live || pending.is_some() { "Stop voice to change devices." }
+                else if app.snapshot.pc_wake_active { "Pause wake listening to test the mic." }
+                else { "Speak for a second to check your input level." };
+            ui.label(RichText::new(hint).size(12.0).color(p.text_muted));
+        });
+    });
+
+    ui.add_space(12.0);
+    card_frame(&p).show(ui, |ui| {
+        ui.set_width(inner);
         section_label(ui, &p, "Hands-free wake word");
         ui.add_space(10.0);
         let wake_on = app.snapshot.wake_armed
             && app.snapshot.settings.get("local_mic_input").and_then(|v| v.as_bool()).unwrap_or(false)
             && app.snapshot.settings.get("wake_word_enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.vertical(|ui| {
+                ui.set_max_width(if inner < 600.0 { inner } else { inner - 260.0 });
                 ui.label(
                     RichText::new("Hey Rose / Hey Jarvis (Always-listening PC mic)")
                         .font(FontId::proportional(14.0))
@@ -645,7 +718,7 @@ pub fn draw_voice(app: &mut RoseApp, ui: &mut Ui) {
                 } else if wake_on {
                     "Armed — resumes listening automatically when voice session ends"
                 } else {
-                    "Paused — click Wake ON to listen offline via ONNX models"
+                    "Paused. Enable wake word to listen locally."
                 };
                 ui.label(
                     RichText::new(sub)
@@ -655,10 +728,10 @@ pub fn draw_voice(app: &mut RoseApp, ui: &mut Ui) {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if wake_on {
-                    if primary_btn(ui, &p, "Wake ON", 102.0, 34.0).clicked() {
+                    if primary_btn(ui, &p, "Pause wake", 112.0, 34.0).clicked() {
                         app.send_action(Action::SetAlwaysWake(false));
                     }
-                } else if ghost_btn(ui, &p, "Wake OFF", 34.0).clicked() {
+                } else if ghost_btn(ui, &p, "Enable wake", 34.0).clicked() {
                     app.send_action(Action::SetAlwaysWake(true));
                 }
             });
@@ -667,11 +740,12 @@ pub fn draw_voice(app: &mut RoseApp, ui: &mut Ui) {
 
     ui.add_space(12.0);
     card_frame(&p).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
+        ui.set_width(inner);
+        ui.horizontal_wrapped(|ui| {
             section_label(ui, &p, "Voice profile");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ghost_btn(ui, &p, "All model & API settings →", 26.0).clicked() {
+                    app.settings_tab = 1;
                     app.page = Page::Settings;
                 }
             });
@@ -707,12 +781,12 @@ pub fn draw_voice(app: &mut RoseApp, ui: &mut Ui) {
         );
 
         let mut next_voice = cur_voice.clone();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Voice name").font(FontId::proportional(13.0)).color(p.text_secondary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 egui::ComboBox::from_id_salt("voice_page_name")
                     .selected_text(&next_voice)
-                    .width(200.0)
+                    .width((inner - 112.0).clamp(128.0, 200.0))
                     .show_ui(ui, |ui| {
                         for v in &voices {
                             ui.selectable_value(&mut next_voice, v.clone(), v);
@@ -730,12 +804,12 @@ pub fn draw_voice(app: &mut RoseApp, ui: &mut Ui) {
         ui.add_space(6.0);
 
         let mut next_lang = cur_lang.clone();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Language mode").font(FontId::proportional(13.0)).color(p.text_secondary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 egui::ComboBox::from_id_salt("voice_page_lang")
                     .selected_text(&next_lang)
-                    .width(200.0)
+                    .width((inner - 112.0).clamp(128.0, 200.0))
                     .show_ui(ui, |ui| {
                         for l in &langs {
                             ui.selectable_value(&mut next_lang, l.clone(), l);
@@ -753,12 +827,12 @@ pub fn draw_voice(app: &mut RoseApp, ui: &mut Ui) {
         ui.add_space(6.0);
 
         let mut next_model = cur_model.clone();
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Voice model").font(FontId::proportional(13.0)).color(p.text_secondary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 egui::ComboBox::from_id_salt("voice_page_model")
                     .selected_text(&next_model)
-                    .width(240.0)
+                    .width((inner - 112.0).clamp(128.0, 240.0))
                     .show_ui(ui, |ui| {
                         for m in &live_models {
                             ui.selectable_value(&mut next_model, m.clone(), m);
@@ -771,6 +845,7 @@ pub fn draw_voice(app: &mut RoseApp, ui: &mut Ui) {
             app.send_action(Action::SetModel(next_model));
         }
     });
+    });
 }
 
 pub fn draw_settings(app: &mut RoseApp, ui: &mut Ui) {
@@ -782,11 +857,48 @@ pub fn draw_settings(app: &mut RoseApp, ui: &mut Ui) {
         "Settings",
         "Appearance, window layout, AI models, safety approvals, and app info",
     );
-    ui.add_space(16.0);
-
-    egui::ScrollArea::vertical().id_salt("settings_scroll").show(ui, |ui| {
+    ui.add_space(12.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+        ui.spacing_mut().button_padding = Vec2::new(14.0, 8.0);
+        for (idx, name) in ["Appearance", "Models & API", "Agent roles", "Safety", "About"].iter().enumerate() {
+            let active = app.settings_tab == idx;
+            let response = ui.add(egui::Button::new(
+                RichText::new(*name).size(13.0).color(if active { p.rose } else { p.text_secondary }))
+                .fill(if active { p.rose_tint } else { p.bg_surface })
+                .stroke(Stroke::new(1.0_f32, if active { p.rose } else { p.border }))
+                .corner_radius(CornerRadius::same(9)).min_size(Vec2::new(0.0, 33.0)));
+            if response.clicked() && !active {
+                app.settings_tab = idx;
+                app.show_api_keys = false;
+                app.model_picker_open = None;
+            }
+        }
+    });
+    if app.model_draft.dirty {
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            status_badge(ui, "Unsaved model changes", p.warn, p.warn_tint);
+            if ghost_btn(ui, &p, "Discard", 28.0).clicked() {
+                app.model_draft.sync_from(&app.snapshot.settings);
+                app.show_api_keys = false;
+                app.model_picker_open = None;
+                app.model_auto_fetch_pending.clear();
+            }
+            if primary_btn(ui, &p, "Save changes", 112.0, 28.0).clicked() {
+                app.send_action(Action::SaveModelSettings(app.model_draft.to_patch()));
+            }
+        });
+    }
+    ui.add_space(14.0);
+    let tab = app.settings_tab;
+    egui::ScrollArea::vertical().id_salt(("settings_scroll", tab)).show(ui, |ui| {
         let cw = (ui.available_width() - 14.0).max(240.0);
-
+        if tab != 0 && !app.online {
+            ui.label(RichText::new("Waiting for the local server. Your changes are kept here.").color(p.warn));
+            return;
+        }
+        if tab == 0 {
         // Themes card with real swatch dots
         card_frame(&p).show(ui, |ui| {
             ui.set_width((cw - 36.0).max(200.0));
@@ -882,15 +994,17 @@ pub fn draw_settings(app: &mut RoseApp, ui: &mut Ui) {
             );
         });
 
-        ui.add_space(12.0);
-        // Full Backend Model, Provider & API configuration
-        draw_model_settings_card(app, ui, &p, (cw - 36.0).max(200.0));
-
-        ui.add_space(12.0);
-        // Agent & Judge role routing
-        draw_role_routing_card(app, ui, &p, (cw - 36.0).max(200.0));
-
-        ui.add_space(12.0);
+        } else if tab == 1 || tab == 2 {
+            // Horizontal scrolling keeps all provider controls reachable at phone widths.
+            egui::ScrollArea::horizontal().id_salt(("model_columns", tab)).show(ui, |ui| {
+                let width = (cw - 36.0).max(684.0);
+                if tab == 1 {
+                    draw_model_settings_card(app, ui, &p, width);
+                } else {
+                    draw_role_routing_card(app, ui, &p, width);
+                }
+            });
+        } else if tab == 3 {
         // Safety
         card_frame(&p).show(ui, |ui| {
             ui.set_width((cw - 36.0).max(200.0));
@@ -930,13 +1044,13 @@ pub fn draw_settings(app: &mut RoseApp, ui: &mut Ui) {
             ui.label(RichText::new(desc).font(FontId::proportional(11.6)).color(p.text_muted));
         });
 
-        ui.add_space(12.0);
+        } else {
         // About card
         card_frame(&p).show(ui, |ui| {
             ui.set_width((cw - 36.0).max(200.0));
             section_label(ui, &p, "About Rose");
             ui.add_space(10.0);
-            setting_kv_row(ui, &p, "UI Engine", "100% Pure Rust Native GPU (eframe / egui)");
+            setting_kv_row(ui, &p, "UI Engine", "Rust · egui");
             setting_kv_row(
                 ui,
                 &p,
@@ -960,6 +1074,7 @@ pub fn draw_settings(app: &mut RoseApp, ui: &mut Ui) {
                 );
             }
         });
+        }
         ui.add_space(16.0);
     });
 }
@@ -1526,7 +1641,7 @@ fn draw_model_settings_card(app: &mut RoseApp, ui: &mut Ui, p: &Palette, card_w:
             let selected = app.model_draft.non_voice_provider == def.id;
             let row_bg = if selected { p.rose_tint } else { p.bg_elevated };
             let row_br = if selected {
-                Color32_alpha(p.rose, 120)
+                with_alpha(p.rose, 120)
             } else {
                 p.border
             };
@@ -1554,33 +1669,42 @@ fn draw_model_settings_card(app: &mut RoseApp, ui: &mut Ui, p: &Palette, card_w:
                     if selected {
                         ui.painter().circle_filled(radio_c, 4.0, p.rose);
                     }
-                    let lbl_g = ui.painter().layout_no_wrap(
+                    let lbl_x = hrect.left() + 28.0;
+                    let pill_reserve = 78.0;
+                    let max_text_w = (hrect.right() - pill_reserve - lbl_x).max(40.0);
+                    let text_clip = Rect::from_min_max(
+                        egui::pos2(lbl_x, hrect.top()),
+                        egui::pos2(hrect.right() - pill_reserve, hrect.bottom()),
+                    );
+                    let clipped_painter = ui.painter().with_clip_rect(text_clip);
+                    let lbl_g = clipped_painter.layout_no_wrap(
                         def.label.to_string(),
                         FontId::proportional(13.4),
                         p.text_primary,
                     );
-                    let lbl_x = hrect.left() + 28.0;
                     let lbl_y = hrect.center().y - 14.0;
                     let lbl_w = lbl_g.size().x;
-                    ui.painter().galley(egui::pos2(lbl_x, lbl_y), lbl_g, p.text_primary);
+                    clipped_painter.galley(egui::pos2(lbl_x, lbl_y), lbl_g, p.text_primary);
                     if !def.badge.is_empty() {
-                        let bg = ui.painter().layout_no_wrap(
+                        let bg = clipped_painter.layout_no_wrap(
                             def.badge.to_string(),
                             FontId::proportional(10.0),
                             p.text_secondary,
                         );
-                        let br = Rect::from_min_size(
-                            egui::pos2(lbl_x + lbl_w + 8.0, lbl_y + 1.0),
-                            Vec2::new(bg.size().x + 12.0, 16.0),
-                        );
-                        ui.painter().rect_filled(br, CornerRadius::same(5), p.hover);
-                        ui.painter().galley(
-                            egui::pos2(br.left() + 6.0, br.center().y - bg.size().y * 0.5),
-                            bg,
-                            p.text_secondary,
-                        );
+                        if lbl_w + bg.size().x + 20.0 <= max_text_w {
+                            let br = Rect::from_min_size(
+                                egui::pos2(lbl_x + lbl_w + 8.0, lbl_y + 1.0),
+                                Vec2::new(bg.size().x + 12.0, 16.0),
+                            );
+                            clipped_painter.rect_filled(br, CornerRadius::same(5), p.hover);
+                            clipped_painter.galley(
+                                egui::pos2(br.left() + 6.0, br.center().y - bg.size().y * 0.5),
+                                bg,
+                                p.text_secondary,
+                            );
+                        }
                     }
-                    ui.painter().text(
+                    clipped_painter.text(
                         egui::pos2(lbl_x, hrect.center().y + 9.0),
                         egui::Align2::LEFT_CENTER,
                         def.sub,
@@ -2139,6 +2263,12 @@ fn draw_model_settings_card(app: &mut RoseApp, ui: &mut Ui, p: &Palette, card_w:
                                     &mut picker_just_opened,
                                     &mut app.model_draft.dirty,
                                 );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("Note: Connection test isn't supported for OpenCode API — save your key and verify in a chat.")
+                                        .font(FontId::proportional(11.2))
+                                        .color(p.text_muted),
+                                );
                             }
                             _ => {}
                         }
@@ -2258,8 +2388,7 @@ fn draw_model_settings_card(app: &mut RoseApp, ui: &mut Ui, p: &Palette, card_w:
     }
 }
 
-#[allow(non_snake_case)]
-fn Color32_alpha(c: egui::Color32, alpha: u8) -> egui::Color32 {
+fn with_alpha(c: egui::Color32, alpha: u8) -> egui::Color32 {
     egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
 }
 
@@ -2277,9 +2406,9 @@ fn save_accent_btn(
     let w = (galley.size().x + 28.0).max(min_w);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, height), Sense::click());
     let bg = if resp.is_pointer_button_down_on() {
-        Color32_alpha(p.rose, 220)
+        with_alpha(p.rose, 220)
     } else if resp.hovered() {
-        Color32_alpha(p.rose, 240)
+        with_alpha(p.rose, 240)
     } else {
         p.rose
     };
@@ -2403,7 +2532,7 @@ fn draw_searchable_model_picker(
     let border = if is_open {
         p.rose
     } else if resp.hovered() {
-        Color32_alpha(p.rose, 120)
+        with_alpha(p.rose, 120)
     } else {
         p.border
     };
@@ -2425,11 +2554,22 @@ fn draw_searchable_model_picker(
     } else {
         p.text_primary
     };
-    ui.painter().text(
-        egui::pos2(rect.left() + 12.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
+    let sel_clip = Rect::from_min_max(
+        egui::pos2(rect.left() + 10.0, rect.top()),
+        egui::pos2(rect.right() - 32.0, rect.bottom()),
+    );
+    let mut sel_job = egui::text::LayoutJob::simple_singleline(
         display,
         FontId::proportional(13.2),
+        text_col,
+    );
+    sel_job.wrap.max_width = (sel_clip.width() - 2.0).max(20.0);
+    sel_job.wrap.max_rows = 1;
+    sel_job.wrap.overflow_character = Some('…');
+    let sel_galley = ui.painter().layout_job(sel_job);
+    ui.painter().with_clip_rect(sel_clip).galley(
+        egui::pos2(rect.left() + 12.0, rect.center().y - sel_galley.size().y * 0.5),
+        sel_galley,
         text_col,
     );
 
@@ -2474,7 +2614,7 @@ fn draw_searchable_model_picker(
         ui.add_space(4.0);
         egui::Frame::new()
             .fill(p.bg_surface)
-            .stroke(Stroke::new(1.0_f32, Color32_alpha(p.rose, 110)))
+            .stroke(Stroke::new(1.0_f32, with_alpha(p.rose, 110)))
             .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin::same(10))
             .show(ui, |ui| {
@@ -2552,11 +2692,22 @@ fn draw_searchable_model_picker(
                                     .rect_filled(cr, CornerRadius::same(7), p.rose_tint);
                                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                             }
-                            ui.painter().text(
-                                egui::pos2(cr.left() + 10.0, cr.center().y),
-                                egui::Align2::LEFT_CENTER,
+                            let custom_clip = Rect::from_min_max(
+                                egui::pos2(cr.left() + 8.0, cr.top()),
+                                egui::pos2(cr.right() - 8.0, cr.bottom()),
+                            );
+                            let mut cjob = egui::text::LayoutJob::simple_singleline(
                                 format!("Use \"{custom_val}\""),
                                 FontId::proportional(12.4),
+                                p.rose,
+                            );
+                            cjob.wrap.max_width = (custom_clip.width() - 2.0).max(20.0);
+                            cjob.wrap.max_rows = 1;
+                            cjob.wrap.overflow_character = Some('…');
+                            let cgalley = ui.painter().layout_job(cjob);
+                            ui.painter().with_clip_rect(custom_clip).galley(
+                                egui::pos2(cr.left() + 10.0, cr.center().y - cgalley.size().y * 0.5),
+                                cgalley,
                                 p.rose,
                             );
                             if cresp.clicked() {
@@ -2588,12 +2739,25 @@ fn draw_searchable_model_picker(
                             if mresp.hovered() {
                                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                             }
-                            ui.painter().text(
-                                egui::pos2(mr.left() + 10.0, mr.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                m.as_str(),
+                            let right_reserve = if active { 54.0 } else { 10.0 };
+                            let mclip = Rect::from_min_max(
+                                egui::pos2(mr.left() + 8.0, mr.top()),
+                                egui::pos2(mr.right() - right_reserve, mr.bottom()),
+                            );
+                            let mcol = if active { p.rose } else { p.text_primary };
+                            let mut mjob = egui::text::LayoutJob::simple_singleline(
+                                m.as_str().to_string(),
                                 FontId::proportional(12.4),
-                                if active { p.rose } else { p.text_primary },
+                                mcol,
+                            );
+                            mjob.wrap.max_width = (mclip.width() - 2.0).max(20.0);
+                            mjob.wrap.max_rows = 1;
+                            mjob.wrap.overflow_character = Some('…');
+                            let mgalley = ui.painter().layout_job(mjob);
+                            ui.painter().with_clip_rect(mclip).galley(
+                                egui::pos2(mr.left() + 10.0, mr.center().y - mgalley.size().y * 0.5),
+                                mgalley,
+                                mcol,
                             );
                             if active {
                                 ui.painter().text(
@@ -2782,7 +2946,7 @@ fn draw_role_routing_card(app: &mut RoseApp, ui: &mut Ui, p: &Palette, card_w: f
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             if configured_summary.is_empty() {
-                status_badge(ui, "No providers configured yet — add an API key above", p.warn, p.warn_tint);
+                status_badge(ui, "Add an API key in Models & API first", p.warn, p.warn_tint);
             } else {
                 for (name, mdl) in &configured_summary {
                     status_badge(ui, &format!("● {name}: {mdl}"), p.good, p.good_tint);

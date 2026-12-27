@@ -234,13 +234,15 @@ class MacroRecorder:
                 def on_press(key):
                     kname = getattr(key, "name", None)
                     kchar = getattr(key, "char", None)
-                    if kname and kname.lower() in _MODIFIER_ALIASES:
-                        self._pressed_mods.add(_MODIFIER_ALIASES[kname.lower()])
-                        return
-                    if self._pressed_mods and (kchar or kname):
+                    with self._lock:
+                        if kname and kname.lower() in _MODIFIER_ALIASES:
+                            self._pressed_mods.add(_MODIFIER_ALIASES[kname.lower()])
+                            return
+                        mods_snapshot = set(self._pressed_mods)
+                    if mods_snapshot and (kchar or kname):
                         base = (kchar if kchar and ord(kchar) >= 32 else (kname or "")).lower()
-                        if base and self._pressed_mods != {"shift"}:
-                            combo = "+".join(sorted(self._pressed_mods) + [base])
+                        if base and mods_snapshot != {"shift"}:
+                            combo = "+".join(sorted(mods_snapshot) + [base])
                             self.record_raw_event({"kind": "hotkey", "keys": combo})
                             return
                     if kchar and ord(kchar) >= 32:
@@ -251,7 +253,8 @@ class MacroRecorder:
                 def on_release(key):
                     kname = getattr(key, "name", None)
                     if kname and kname.lower() in _MODIFIER_ALIASES:
-                        self._pressed_mods.discard(_MODIFIER_ALIASES[kname.lower()])
+                        with self._lock:
+                            self._pressed_mods.discard(_MODIFIER_ALIASES[kname.lower()])
 
                 self._mouse_listener = mouse.Listener(on_click=on_click)
                 self._kb_listener = keyboard.Listener(on_press=on_press, on_release=on_release)
@@ -283,7 +286,7 @@ class MacroRecorder:
             # Usually the very last click is on the dashboard "Stop Recording" button itself
             if trim_last_click and raw and raw[-1].get("kind") == "click":
                 last_win = str(raw[-1].get("windowTitle") or "").lower()
-                if "rose" in last_win or "rose" in last_win:
+                if "rose" in last_win:
                     raw = raw[:-1]
             steps = coalesce_events(raw)
             name = self._active_name

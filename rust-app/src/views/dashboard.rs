@@ -4,7 +4,7 @@ use egui::{
 
 use crate::app::{Action, Page, RoseApp};
 use crate::icons::{self, Icon};
-use crate::models::relative_time;
+use crate::models::{normalize_epoch_sec, relative_time};
 use crate::orb::paint_rose_orb;
 use crate::views::card_frame;
 
@@ -14,13 +14,18 @@ pub fn draw_dashboard(app: &mut RoseApp, ui: &mut Ui) {
     let voice_active = app.is_voice_active();
     let voice_pending = app.voice_pending.map(|(t, _)| t);
 
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(
-        if voice_active || voice_pending.is_some() { 16 } else { 33 },
-    ));
+    let (focused, minimized) = ui.ctx().input(|i| (i.focused, i.viewport().minimized.unwrap_or(false)));
+    if !minimized {
+        if voice_active || voice_pending.is_some() || app.orb_energy > 0.01 {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+        } else if focused {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
+        }
+    }
 
-    let avail_w = ui.available_width();
+    let avail_w = (ui.available_width() - 12.0).max(260.0);
     let orb_w = avail_w.min(820.0);
-    let orb_h = if avail_w < 540.0 { 145.0 } else { 196.0 };
+    let orb_h = if avail_w < 540.0 || ui.available_height() < 680.0 { 132.0 } else { 166.0 };
 
     egui::ScrollArea::vertical()
         .id_salt("dashboard_scroll")
@@ -75,16 +80,12 @@ pub fn draw_dashboard(app: &mut RoseApp, ui: &mut Ui) {
                         if resp.has_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
                         {
-                            let txt = app.draft.trim().to_string();
-                            if !txt.is_empty() {
-                                app.draft.clear();
-                                app.send_action(Action::SendChat(txt));
-                                app.page = Page::Chat;
-                            }
+                            app.submit_chat();
                         }
 
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
+                            if avail_w >= 600.0 {
                             // Crisp vector camera button
                             let (cam_r, cam_resp) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::click());
                             ui.painter().rect(
@@ -96,7 +97,7 @@ pub fn draw_dashboard(app: &mut RoseApp, ui: &mut Ui) {
                             );
                             icons::draw(ui.painter(), cam_r.shrink(8.0), Icon::Camera, p.text_secondary);
                             if cam_resp.on_hover_text("Capture screen").clicked() {
-                                app.send_action(Action::CaptureScreenshot);
+                                app.send_action(Action::CaptureScreenshot(app.snapshot.workspace_root.clone()));
                             }
 
                             ui.add_space(8.0);
@@ -172,10 +173,12 @@ pub fn draw_dashboard(app: &mut RoseApp, ui: &mut Ui) {
                                     .on_hover_text("Configure backend text brain provider, model & API keys in Settings")
                                     .clicked()
                                 {
+                                    app.settings_tab = 1;
                                     app.page = Page::Settings;
                                 }
                             }
 
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 // Crisp vector Send button ↑
                                 let can_send = !app.draft.trim().is_empty();
@@ -185,10 +188,7 @@ pub fn draw_dashboard(app: &mut RoseApp, ui: &mut Ui) {
                                 ui.painter().rect_filled(sr, CornerRadius::same(10), sfill);
                                 icons::draw(ui.painter(), sr.shrink(9.0), Icon::SendUp, sfg);
                                 if can_send && sresp.on_hover_text("Send message").clicked() {
-                                    let txt = app.draft.trim().to_string();
-                                    app.draft.clear();
-                                    app.send_action(Action::SendChat(txt));
-                                    app.page = Page::Chat;
+                                    app.submit_chat();
                                 }
 
                                 ui.add_space(10.0);
@@ -263,12 +263,14 @@ pub fn draw_dashboard(app: &mut RoseApp, ui: &mut Ui) {
                     (Icon::Code, "Write code", "Help me write code for "),
                     (Icon::Folder, "Organize files", "Help me organize the files in "),
                 ];
-                ui.horizontal(|ui| {
-                    let total_cw = 4.0 * 128.0 + 3.0 * 10.0;
+                let cols = if avail_w >= 560.0 { 4 } else { 2 };
+                for row in chips.chunks(cols) {
+                    ui.horizontal(|ui| {
+                    let total_cw = cols as f32 * 138.0 - 10.0;
                     let pad = ((ui.available_width() - total_cw) * 0.5).max(0.0);
                     ui.add_space(pad);
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    for (ic, label, prompt) in chips {
+                    for &(ic, label, prompt) in row {
                         let (cr, cresp) = ui.allocate_exact_size(Vec2::new(128.0, 34.0), Sense::click());
                         ui.painter().rect(
                             cr,
@@ -290,10 +292,11 @@ pub fn draw_dashboard(app: &mut RoseApp, ui: &mut Ui) {
                             app.draft = prompt.to_string();
                         }
                     }
-                });
+                    });
+                }
             });
 
-            ui.add_space(26.0);
+            ui.add_space(20.0);
 
             // Bottom 2-column grid — FIXED vertical card layout so nothing overflows!
             let two_col = avail_w >= 680.0;
@@ -364,8 +367,8 @@ fn draw_recent_activity(app: &mut RoseApp, ui: &mut Ui, width: f32) {
                     if c.tool.starts_with("browser") { Icon::Globe } else { Icon::Wrench },
                 ));
             }
-            for t in app.snapshot.tasks.iter().rev().take(4) {
-                rows.push((t.title.clone(), t.state.clone(), t.started_at, Icon::Tasks));
+            for t in app.snapshot.tasks.iter().take(4) {
+                rows.push((t.title.clone(), t.state.clone(), normalize_epoch_sec(t.started_at), Icon::Tasks));
             }
             rows.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
             rows.truncate(4);

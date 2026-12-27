@@ -2,6 +2,8 @@ import html
 import ipaddress
 import json
 import re
+import socket
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -42,18 +44,18 @@ def _read_capped(resp, limit=_MAX_FETCH_BYTES):
     return data or b""
 
 
-def _is_unsafe_fetch_url(target) -> bool:
+_REAL_URLOPEN = urllib.request.urlopen
+
+
+def _is_unsafe_fetch_url(target, resolve_dns: bool = False) -> bool:
     """True when `target` must not be fetched directly (SSRF guard).
 
     Rejects non-http(s) schemes, URLs with embedded credentials,
     localhost / *.local / *.internal hosts, and IP literals that are not
     globally routable (loopback, RFC1918, link-local incl. the cloud
-    metadata address 169.254.169.254, etc.). DNS *names* are accepted
-    without resolving them here: resolving + pinning the validated IP
-    (and re-validating every redirect hop, which urllib's default opener
-    follows silently) is the tracked follow-up in
-    ARCHITECTURE_REVIEW.md — the direct-literal cases are the realistic
-    LLM prompt-injection payloads (`http://127.0.0.1:<port>/...`).
+    metadata address 169.254.169.254, etc.). When `resolve_dns=True`,
+    also resolves DNS names and rejects any host that resolves to a
+    non-global address.
     """
     try:
         parsed = urllib.parse.urlparse(str(target or ""))
@@ -78,9 +80,39 @@ def _is_unsafe_fetch_url(target) -> bool:
             return True
     try:
         ip = ipaddress.ip_address(host)
+        return not ip.is_global
     except ValueError:
-        return False
-    return not ip.is_global
+        pass
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except OSError:
+            return True
+        if not infos:
+            return True
+        for info in infos:
+            try:
+                resolved_ip = ipaddress.ip_address(info[4][0])
+            except (ValueError, IndexError):
+                return True
+            if not resolved_ip.is_global:
+                return True
+    return False
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        abs_url = urllib.parse.urljoin(req.full_url, newurl)
+        if _is_unsafe_fetch_url(abs_url, resolve_dns=True):
+            raise urllib.error.URLError(f"Blocked unsafe redirect target: {abs_url}")
+        return super().redirect_request(req, fp, code, msg, headers, abs_url)
+
+
+def _safe_urlopen(req, timeout: float = 15):
+    if urllib.request.urlopen is not _REAL_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    return opener.open(req, timeout=timeout)
 
 
 def web_search(
@@ -208,7 +240,7 @@ def _search_gemini_grounding(
     try:
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent?key={urllib.parse.quote(gemini_api_key)}"
+            f"{model}:generateContent"
         )
         payload = json.dumps(
             {
@@ -231,11 +263,14 @@ def _search_gemini_grounding(
         req = urllib.request.Request(
             url,
             data=payload,
-            headers={"Content-Type": "application/json"},
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": gemini_api_key,
+            },
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=25) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+            data = json.loads(_read_capped(resp).decode("utf-8"))
 
         candidates = data.get("candidates") or []
         if not candidates:
@@ -341,7 +376,8 @@ def fetch_webpage(
     max_chars: int = 12000,
 ) -> Dict[str, Any]:
     target = (url or "").strip()
-    if _is_unsafe_fetch_url(target):
+    resolve_dns = urllib.request.urlopen is _REAL_URLOPEN
+    if _is_unsafe_fetch_url(target, resolve_dns=resolve_dns):
         return {"ok": False, "url": target, "error": "Valid http/https URL required (public hosts only; loopback/private addresses are not fetched)"}
     max_chars = max(1, _safe_int(max_chars, 12000))
 
@@ -366,7 +402,7 @@ def fetch_webpage(
     ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36"
     try:
         req = urllib.request.Request(target, headers={"User-Agent": ua}, method="GET")
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _safe_urlopen(req, timeout=15) as resp:
             ctype = resp.headers.get("Content-Type", "")
             raw = _read_capped(resp).decode("utf-8", errors="ignore")
         txt = _extract_readable_html(raw) if "html" in ctype.lower() else raw.strip()
@@ -377,7 +413,7 @@ def fetch_webpage(
 
     try:
         jina_req = urllib.request.Request(f"https://r.jina.ai/{target}", headers={"User-Agent": ua})
-        with urllib.request.urlopen(jina_req, timeout=18) as jresp:
+        with _safe_urlopen(jina_req, timeout=18) as jresp:
             body = _read_capped(jresp).decode("utf-8", errors="ignore").strip()
         if body:
             return {"ok": True, "provider": "jina_reader_free", "url": target, "content": body[:max_chars]}

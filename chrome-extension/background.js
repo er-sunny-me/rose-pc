@@ -95,14 +95,21 @@ function connectWs() {
       }
     };
 
-    ws.onclose = () => {
+    const sock = ws;
+    let disconnectHandled = false;
+    const handleDisconnect = () => {
+      if (disconnectHandled || ws !== sock) return;
+      disconnectHandled = true;
       cleanupSocket();
       scheduleReconnect();
     };
 
-    ws.onerror = () => {
-      cleanupSocket();
-      scheduleReconnect();
+    sock.onclose = handleDisconnect;
+    sock.onerror = () => {
+      try {
+        sock.close();
+      } catch (_e) {}
+      handleDisconnect();
     };
   });
 }
@@ -236,8 +243,16 @@ function forwardVaultSaveCandidate(msg) {
   } catch (_e) {}
   const key = `${origin}|${username.toLowerCase()}`;
   const now = Date.now();
+  for (const [k, ts] of vaultCandidateRecent.entries()) {
+    if (now - ts >= 30000) vaultCandidateRecent.delete(k);
+  }
   if (now - (vaultCandidateRecent.get(key) || 0) < 30000) return;
   vaultCandidateRecent.set(key, now);
+  while (vaultCandidateRecent.size > 200) {
+    const oldestKey = vaultCandidateRecent.keys().next().value;
+    if (oldestKey === undefined) break;
+    vaultCandidateRecent.delete(oldestKey);
+  }
   fetch("http://127.0.0.1:8765/api/vault/save-prompt", {
     method: "POST",
     headers: { "Content-Type": "application/json" },

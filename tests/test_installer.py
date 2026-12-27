@@ -68,7 +68,23 @@ class TestOneClickInstallerAndTray(unittest.TestCase):
                     sys.stdout = old_out
                     sys.stderr = old_err
 
-    def test_shortcut_creation_targets_pythonw_tray(self):
+    def test_default_entrypoint_launches_only_the_rust_app(self):
+        from src import app
+        from src.core.paths import NATIVE_EXE
+
+        with patch.object(sys, "argv", ["app.py"]), patch.object(Path, "is_file", return_value=True), \
+                patch.object(app.subprocess, "Popen") as launch, patch.object(app, "RosePcBackend") as server:
+            app.main()
+            launch.assert_called_once_with([str(NATIVE_EXE)], cwd=REPO_ROOT)
+            server.assert_not_called()
+
+    def test_installer_uses_native_release_and_no_web_build(self):
+        script = (REPO_ROOT / "scripts/install.ps1").read_text(encoding="utf-8")
+        self.assertIn(r"rust-app\target\release\Rose.exe", script)
+        self.assertNotIn("npm", script)
+        self.assertNotIn("app.py --tray", script)
+
+    def test_shortcut_creation_targets_native_rose(self):
         ps1 = REPO_ROOT / "scripts" / "install.ps1"
         with tempfile.TemporaryDirectory() as tmp:
             lnk = Path(tmp) / "Rose AI.lnk"
@@ -78,7 +94,7 @@ class TestOneClickInstallerAndTray(unittest.TestCase):
                 f"$src = Get-Content '{ps1}' -Raw; "
                 "$src = $src -replace '(?m)^Install-RoseMain\\s*$', ''; "
                 "Invoke-Expression $src; "
-                f"New-RoseShortcut '{lnk}' 'C:\\Python\\pythonw.exe' 'app.py --tray' '{REPO_ROOT}' '{ico}'; "
+                f"New-RoseShortcut '{lnk}' 'C:\\Rose\\Rose.exe' '' '{REPO_ROOT}' '{ico}'; "
                 "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('" + str(lnk) + "'); "
                 "Write-Output \"$($s.TargetPath)|$($s.Arguments)|$($s.WorkingDirectory)\""
             )
@@ -90,7 +106,7 @@ class TestOneClickInstallerAndTray(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertTrue(lnk.is_file())
-            self.assertIn("pythonw.exe|app.py --tray|", proc.stdout.strip())
+            self.assertIn("Rose.exe||", proc.stdout.strip())
 
 
 if __name__ == "__main__":

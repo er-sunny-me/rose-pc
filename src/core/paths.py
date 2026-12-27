@@ -3,7 +3,7 @@ from pathlib import Path
 
 REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 ENV_PATH: str = str(REPO_ROOT / ".env")
-WEB_DIST_DIR: str = str(REPO_ROOT / "web" / "dist")
+NATIVE_EXE = REPO_ROOT / "rust-app" / "target" / "release" / "Rose.exe"
 ASSETS_DIR: Path = REPO_ROOT / "assets"
 AVATAR_2D_DIR: str = str(ASSETS_DIR / "avatar-2d")
 MODELS_DIR: Path = REPO_ROOT / "models"

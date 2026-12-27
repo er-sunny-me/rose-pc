@@ -243,6 +243,47 @@ class TestStartOutput(unittest.TestCase):
         eng.play_audio_chunk(_loud_pcm24k())
         self.assertEqual(eng._out_total_samples, 0)
 
+    def test_echo_guard_includes_hardware_latency_after_drain(self):
+        from types import SimpleNamespace
+        eng, _, _ = _make_engine()
+        eng.start_output()
+        self.addCleanup(eng.stop)
+        eng.play_audio_chunk(_loud_pcm24k(4800))
+        out = np.zeros((12000, 1), dtype=np.int16)
+        with patch("src.voice.audio_engine.time.monotonic", return_value=123.0) as clock:
+            eng._out_callback(out, len(out), SimpleNamespace(currentTime=1.0, outputBufferDacTime=1.15), None)
+            self.assertEqual(eng._out_total_samples, 0)
+            clock.return_value = 123.48
+            self.assertTrue(eng._speaker_active())
+            clock.return_value = 123.72
+            self.assertFalse(eng._speaker_active())
+
+    def test_stop_error_still_releases_device(self):
+        eng, _, _ = _make_engine()
+        eng.start_output()
+        stream = eng._out_stream
+
+        def device_removed():
+            raise OSError("device removed")
+
+        stream.stop = device_removed
+        eng.stop()
+        self.assertTrue(stream.closed)
+
+    def test_stalled_output_is_bounded_and_can_resume(self):
+        eng, _, _ = _make_engine()
+        eng.start_output()
+        self.addCleanup(eng.stop)
+        eng.play_audio_chunk(b"\x01")
+        self.assertEqual(eng._out_total_samples, 0)
+        for _ in range(80):
+            eng.play_audio_chunk(_loud_pcm24k(24000))
+        self.assertLessEqual(eng._out_total_samples, 60 * eng._out_samplerate)
+        self.assertGreater(eng._out_total_samples, 58 * eng._out_samplerate)
+        eng.flush_playback()
+        eng.play_audio_chunk(_loud_pcm24k())
+        self.assertGreater(eng._out_total_samples, 0)
+
     def test_start_output_failure_leaves_engine_stopped(self):
         _FAKE["output_start_raises"] = True
         eng, _, _ = _make_engine()
@@ -251,6 +292,8 @@ class TestStartOutput(unittest.TestCase):
         self.assertFalse(eng._running)
         self.assertIsNone(eng._out_stream)
         self.assertEqual(eng.active_output_label, "")
+        self.assertTrue(_FAKE["output_streams"])
+        self.assertTrue(all(stream.closed for stream in _FAKE["output_streams"]))
 
     def test_speaker_amp_flows_without_a_mic(self):
         # Before this run speaker_amp only updated from the mic callback,

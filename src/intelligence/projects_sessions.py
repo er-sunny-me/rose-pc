@@ -1,4 +1,5 @@
 """Project Memory, Project History & Resumable Coding Agent Session Tracker."""
+import contextlib
 import glob
 import json
 import os
@@ -252,28 +253,27 @@ class ProjectSessionTracker:
         oc_db = os.path.join(os.path.expanduser("~"), ".local", "share", "opencode", "opencode.db")
         if os.path.isfile(oc_db):
             try:
-                conn = sqlite3.connect(f"file:{oc_db}?mode=ro", uri=True, timeout=1.5)
-                conn.row_factory = sqlite3.Row
-                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-                if "session" in tables:
-                    cols = {r[1] for r in conn.execute("PRAGMA table_info(session)").fetchall()}
-                    sel_dir = "directory" if "directory" in cols else "'' AS directory"
-                    sel_title = "title" if "title" in cols else "id AS title"
-                    order_col = "time_updated" if "time_updated" in cols else "rowid"
-                    rows = conn.execute(
-                        f"SELECT id, {sel_title}, {sel_dir} FROM session ORDER BY {order_col} DESC LIMIT 6"
-                    ).fetchall()
-                    for r in rows:
-                        discovered.append(
-                            {
-                                "agent": "opencode",
-                                "sessionId": str(r["id"]),
-                                "title": str(r["title"] or r["id"]),
-                                "workspace": str(r["directory"] or ""),
-                                "mtime": 0,
-                            }
-                        )
-                conn.close()
+                with contextlib.closing(sqlite3.connect(f"file:{oc_db}?mode=ro", uri=True, timeout=1.5)) as conn:
+                    conn.row_factory = sqlite3.Row
+                    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    if "session" in tables:
+                        cols = {r[1] for r in conn.execute("PRAGMA table_info(session)").fetchall()}
+                        sel_dir = "directory" if "directory" in cols else "'' AS directory"
+                        sel_title = "title" if "title" in cols else "id AS title"
+                        order_col = "time_updated" if "time_updated" in cols else "rowid"
+                        rows = conn.execute(
+                            f"SELECT id, {sel_title}, {sel_dir} FROM session ORDER BY {order_col} DESC LIMIT 6"
+                        ).fetchall()
+                        for r in rows:
+                            discovered.append(
+                                {
+                                    "agent": "opencode",
+                                    "sessionId": str(r["id"]),
+                                    "title": str(r["title"] or r["id"]),
+                                    "workspace": str(r["directory"] or ""),
+                                    "mtime": 0,
+                                }
+                            )
             except Exception:
                 pass
 

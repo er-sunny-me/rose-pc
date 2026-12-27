@@ -47,6 +47,9 @@ MAX_JOBS_KEPT = 50
 RATE_LIMIT_PER_MINUTE = 60
 AUTH_FAIL_LIMIT_PER_MINUTE = 10
 MAX_WAIT_SECONDS = 25.0
+MAX_CONCURRENT_JOBS = 4
+PEER_TTL_SECONDS = 24 * 3600
+MAX_PEERS = 100
 
 # Tailscale assigns addresses from the CGNAT range 100.64.0.0/10.
 _TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
@@ -172,6 +175,7 @@ class AgentLinkService:
         self._job_order: deque = deque()
         self._rate: Dict[str, deque] = {}
         self._auth_fails: Dict[str, deque] = {}
+        self._job_sem = threading.Semaphore(MAX_CONCURRENT_JOBS)
 
     # ---------------------------------------------------------- lifecycle
     def sync(self) -> Dict[str, Any]:
@@ -295,6 +299,15 @@ class AgentLinkService:
         """Record peer activity; True when this peer is new."""
         now = self._clock()
         with self._lock:
+            stale = [
+                k for k, p in self._peers.items()
+                if now - float(p.get("lastSeenAt", now)) > PEER_TTL_SECONDS
+            ]
+            for k in stale:
+                del self._peers[k]
+            if len(self._peers) >= MAX_PEERS and name not in self._peers:
+                oldest = min(self._peers.items(), key=lambda kv: kv[1].get("lastSeenAt", 0))[0]
+                self._peers.pop(oldest, None)
             peer = self._peers.get(name)
             is_new = peer is None
             if peer is None:
@@ -308,9 +321,14 @@ class AgentLinkService:
 
     def _rate_ok(self, bucket: Dict[str, deque], ip: str, limit: int) -> bool:
         now = self._clock()
+        cutoff = now - 60
         with self._lock:
+            if len(bucket) > 64:
+                stale_keys = [k for k, dq in bucket.items() if not dq or dq[-1] <= cutoff]
+                for k in stale_keys:
+                    del bucket[k]
             hits = bucket.setdefault(ip, deque())
-            while hits and hits[0] <= now - 60:
+            while hits and hits[0] <= cutoff:
                 hits.popleft()
             if len(hits) >= limit:
                 return False
@@ -346,19 +364,35 @@ class AgentLinkService:
                 if old != job_id:
                     self._jobs.pop(old, None)
 
+        if not self._job_sem.acquire(blocking=False):
+            job["error"] = "Agent Link is busy. Please retry shortly."
+            job["status"] = "error"
+            job["finishedAt"] = self._clock()
+            job["done"].set()
+            return job
+
         def run() -> None:
             try:
                 reply = self._message_handler(peer, text, kind)
                 job["result"] = str(reply or "")[:20000]
                 job["status"] = "done"
-            except Exception as exc:  # handler reports honestly, never raises raw
-                job["error"] = f"{type(exc).__name__}: {exc}"[:500]
+            except Exception:  # never leak raw exception/trace details to remote peers
+                logger.exception("Agent Link job %s failed", job_id)
+                job["error"] = "Internal error while processing request."
                 job["status"] = "error"
             finally:
                 job["finishedAt"] = self._clock()
                 job["done"].set()
+                self._job_sem.release()
 
-        threading.Thread(target=run, daemon=True, name=f"RoseAgentLinkJob-{job_id[:6]}").start()
+        try:
+            threading.Thread(target=run, daemon=True, name=f"RoseAgentLinkJob-{job_id[:6]}").start()
+        except Exception:
+            self._job_sem.release()
+            job["error"] = "Internal error while starting request."
+            job["status"] = "error"
+            job["finishedAt"] = self._clock()
+            job["done"].set()
         return job
 
     def _job_view(self, job: Dict[str, Any]) -> Dict[str, Any]:

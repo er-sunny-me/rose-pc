@@ -1,8 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Child;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -65,18 +66,16 @@ pub enum Action {
     DeleteSession(String),
     ToggleVoice(bool),
     ToggleMute,
+    TestMicrophone(String),
     SetAlwaysWake(bool),
     SetModel(String),
     SetApproval(String),
     SaveModelSettings(serde_json::Value),
     PatchSettings { patch: serde_json::Value, toast: String },
     RefreshProviders(bool),
-    FetchLiveModels(String),
-    FetchInceptionModels(String),
-    FetchOpenRouterModels(String),
     FetchProviderModels { provider: String, payload: serde_json::Value },
     TestProvider { provider: String, payload: serde_json::Value },
-    CaptureScreenshot,
+    CaptureScreenshot(String),
     RunMultiAgent { objective: String, mode: String },
     CancelMultiAgent(String),
     ClearCommands,
@@ -95,15 +94,14 @@ enum BgMsg {
     Skills(Vec<SkillInfo>),
     Update(UpdateInfo),
     ProviderStatus(ProviderModelsStatus),
-    SettingsSaved,
-    LiveModels(Vec<String>),
-    InceptionModels(Vec<String>),
-    OpenRouterModels(Vec<String>),
+    SettingsSaved(serde_json::Value),
     ProviderModelsFetched { provider: String, models: Vec<String>, error: Option<String> },
     ProviderTestDone { provider: String, result: ProviderTestResult },
     ModelFetchDone,
     Online(bool),
-    VoiceStateHint { active: bool, state: String },
+    VoiceFailed,
+    MicTestFinished,
+    ChatFailed(String),
     Toast { text: String, is_err: bool },
 }
 
@@ -126,6 +124,7 @@ pub struct RoseApp {
     pub model_fetch_errors: HashMap<String, String>,
     pub fetched_models: HashMap<String, Vec<String>>,
     pub model_auto_fetch_pending: HashMap<String, (Instant, String, serde_json::Value)>,
+    pub model_auto_fetch_inflight: HashMap<String, String>,
     pub model_auto_fetch_done: HashMap<String, String>,
     pub model_picker_open: Option<String>,
     pub model_picker_search: String,
@@ -145,8 +144,10 @@ pub struct RoseApp {
     pub memory_filter: String,
 
     pub search_open: bool,
+    pub search_just_opened: bool,
     pub search_query: String,
     pub theme_popup_open: bool,
+    pub theme_popup_just_opened: bool,
     pub pinned: bool,
     pub mode_idx: usize,
     pub voice_pending: Option<(bool, Instant)>,
@@ -154,9 +155,14 @@ pub struct RoseApp {
     pub last_seen_wake_seq: u64,
     pub wake_initialized: bool,
 
-    toast: Option<(String, bool, Instant)>,
+    toasts: VecDeque<(String, bool, Instant)>,
     logo_tex: Option<TextureHandle>,
-    tx_action: Sender<Action>,
+    tx_action: SyncSender<Action>,
+    queue_full: std::cell::Cell<bool>,
+    stopping: Arc<AtomicBool>,
+    compact: bool,
+    pub settings_tab: usize,
+    pub testing_mic: bool,
     rx_bg: Receiver<BgMsg>,
     spawned_backend: Arc<Mutex<Option<Child>>>,
     dwm_synced_theme: Option<ThemeId>,
@@ -190,10 +196,13 @@ impl RoseApp {
             cc.egui_ctx.load_texture("rose_orb_logo", color_img, TextureOptions::LINEAR)
         });
 
-        let (tx_action, rx_action) = mpsc::channel::<Action>();
-        let (tx_bg, rx_bg) = mpsc::channel::<BgMsg>();
+        let (tx_action, rx_action) = mpsc::sync_channel::<Action>(32);
+        let (tx_bg, rx_bg) = mpsc::sync_channel::<BgMsg>(12);
         let ctx_bg = cc.egui_ctx.clone();
         let backend_slot = Arc::clone(&spawned_backend);
+        // Backpressure keeps snapshots bounded when the window is minimized.
+        let stopping = Arc::new(AtomicBool::new(false));
+        let cancelled = stopping.clone();
 
         // Background worker: auto-start backend if down, poll live state, handle actions
         thread::spawn(move || {
@@ -203,11 +212,11 @@ impl RoseApp {
                     is_err: false,
                 });
                 ctx_bg.request_repaint();
+                let Ok(mut slot) = backend_slot.lock() else { return };
+                if cancelled.load(Ordering::Acquire) { return; }
                 match api::spawn_backend() {
                     Ok(child) => {
-                        if let Ok(mut g) = backend_slot.lock() {
-                            *g = Some(child);
-                        }
+                        *slot = Some(child);
                     }
                     Err(err) => {
                         let _ = tx_bg.send(BgMsg::Toast {
@@ -217,8 +226,10 @@ impl RoseApp {
                         ctx_bg.request_repaint();
                     }
                 }
+                drop(slot);
                 let deadline = Instant::now() + Duration::from_secs(35);
                 while Instant::now() < deadline {
+                    if cancelled.load(Ordering::Acquire) { return; }
                     if api::check_health(350) {
                         break;
                     }
@@ -226,7 +237,7 @@ impl RoseApp {
                 }
             }
 
-            let fetch_all = |tx: &Sender<BgMsg>, ctx: &egui::Context| {
+            let fetch_all = |tx: &SyncSender<BgMsg>, ctx: &egui::Context| {
                 match api::get_snapshot() {
                     Ok(snap) => {
                         let _ = tx.send(BgMsg::Online(true));
@@ -236,6 +247,7 @@ impl RoseApp {
                         let _ = tx.send(BgMsg::Online(false));
                     }
                 }
+                ctx.request_repaint();
                 if let Ok(ov) = api::get_sessions() {
                     let _ = tx.send(BgMsg::Sessions {
                         active: ov.active_session_id,
@@ -258,43 +270,136 @@ impl RoseApp {
             let mut last_poll = Instant::now();
             let mut last_slow = Instant::now();
 
-            loop {
+            while !cancelled.load(Ordering::Acquire) {
                 // Drain pending user actions
                 while let Ok(action) = rx_action.try_recv() {
+                    if cancelled.load(Ordering::Acquire) { return; }
+                    let refresh_sessions = matches!(&action, Action::NewSession | Action::SwitchSession(_)
+                        | Action::DeleteSession(_) | Action::SendChat(_));
+                    let is_refresh_all = matches!(&action, Action::RefreshAll);
+                    let voice_request = matches!(&action, Action::ToggleVoice(_));
+
+                    // Execute slow network/audio actions on a detached thread so voice/chat/mute NEVER block!
+                    match action {
+                        Action::TestMicrophone(device) => {
+                            let tx = tx_bg.clone();
+                            let ctx = ctx_bg.clone();
+                            thread::spawn(move || {
+                                let res = api::test_microphone(&device);
+                                let _ = tx.send(BgMsg::MicTestFinished);
+                                match res {
+                                    Ok(msg) => {
+                                        let _ = tx.send(BgMsg::Toast { text: msg, is_err: false });
+                                    }
+                                    Err(err) => {
+                                        let _ = tx.send(BgMsg::Toast { text: err, is_err: true });
+                                    }
+                                }
+                                ctx.request_repaint();
+                            });
+                            continue;
+                        }
+                        Action::RefreshProviders(force) => {
+                            let tx = tx_bg.clone();
+                            let ctx = ctx_bg.clone();
+                            thread::spawn(move || {
+                                let res = api::get_provider_models(force);
+                                let _ = tx.send(BgMsg::ModelFetchDone);
+                                match res {
+                                    Ok(ps) => {
+                                        let _ = tx.send(BgMsg::ProviderStatus(ps));
+                                        let _ = tx.send(BgMsg::Toast {
+                                            text: "Providers & CLI models refreshed".to_string(),
+                                            is_err: false,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let _ = tx.send(BgMsg::Toast { text: err, is_err: true });
+                                    }
+                                }
+                                ctx.request_repaint();
+                            });
+                            continue;
+                        }
+                        Action::FetchProviderModels { provider, payload } => {
+                            let tx = tx_bg.clone();
+                            let ctx = ctx_bg.clone();
+                            thread::spawn(move || {
+                                match api::fetch_provider_models(payload) {
+                                    Ok(models) => {
+                                        let _ = tx.send(BgMsg::ProviderModelsFetched {
+                                            provider,
+                                            models,
+                                            error: None,
+                                        });
+                                    }
+                                    Err(err) => {
+                                        let _ = tx.send(BgMsg::ProviderModelsFetched {
+                                            provider,
+                                            models: Vec::new(),
+                                            error: Some(err),
+                                        });
+                                    }
+                                }
+                                ctx.request_repaint();
+                            });
+                            continue;
+                        }
+                        Action::TestProvider { provider, payload } => {
+                            let tx = tx_bg.clone();
+                            let ctx = ctx_bg.clone();
+                            thread::spawn(move || {
+                                match api::test_provider(payload) {
+                                    Ok(result) => {
+                                        let ok = result.ok;
+                                        let msg = if ok {
+                                            format!("{} connected ({}ms)", result.label, result.latency_ms)
+                                        } else {
+                                            result.error.clone()
+                                        };
+                                        let _ = tx.send(BgMsg::ProviderTestDone { provider, result });
+                                        let _ = tx.send(BgMsg::Toast { text: msg, is_err: !ok });
+                                    }
+                                    Err(err) => {
+                                        let _ = tx.send(BgMsg::ProviderTestDone {
+                                            provider,
+                                            result: ProviderTestResult {
+                                                ok: false,
+                                                error: err.clone(),
+                                                ..Default::default()
+                                            },
+                                        });
+                                        let _ = tx.send(BgMsg::Toast { text: err, is_err: true });
+                                    }
+                                }
+                                ctx.request_repaint();
+                            });
+                            continue;
+                        }
+                        _ => {}
+                    }
+
                     let res = match action {
                         Action::RefreshAll => {
                             fetch_all(&tx_bg, &ctx_bg);
+                            last_poll = Instant::now();
+                            last_slow = Instant::now();
                             Ok(None)
                         }
-                        Action::SendChat(text) => api::send_chat(&text).map(|_| None),
+                        Action::SendChat(text) => match api::send_chat(&text) {
+                            Ok(()) => Ok(None),
+                            Err(err) => {
+                                let _ = tx_bg.send(BgMsg::ChatFailed(text));
+                                Err(err)
+                            }
+                        },
                         Action::NewSession => api::new_session().map(|_| Some("Started new chat".to_string())),
                         Action::SwitchSession(id) => api::switch_session(&id).map(|_| None),
                         Action::DeleteSession(id) => api::delete_session(&id).map(|_| Some("Chat deleted".to_string())),
-                        Action::ToggleVoice(is_active) => {
-                            if is_active {
-                                match api::stop_voice() {
-                                    Ok(()) => {
-                                        let _ = tx_bg.send(BgMsg::VoiceStateHint {
-                                            active: false,
-                                            state: "idle".to_string(),
-                                        });
-                                        Ok(Some("Voice stopped".to_string()))
-                                    }
-                                    Err(e) => Err(e),
-                                }
-                            } else {
-                                match api::start_voice() {
-                                    Ok(()) => {
-                                        let _ = tx_bg.send(BgMsg::VoiceStateHint {
-                                            active: true,
-                                            state: "listening".to_string(),
-                                        });
-                                        Ok(Some("Voice live — PC mic & speakers".to_string()))
-                                    }
-                                    Err(e) => Err(e),
-                                }
-                            }
-                        }
+                        // Starting the API call doesn't mean a live connection exists.
+                        // Only the server snapshot can confirm voice state.
+                        Action::ToggleVoice(true) => api::stop_voice().map(|_| None),
+                        Action::ToggleVoice(false) => api::start_voice().map(|_| None),
                         Action::ToggleMute => api::toggle_mute().map(|muted| {
                             Some(if muted { "Mic muted".to_string() } else { "Mic unmuted".to_string() })
                         }),
@@ -323,9 +428,10 @@ impl RoseApp {
                                 .map(|_| Some("Approval level saved".to_string()))
                         }
                         Action::SaveModelSettings(patch) => {
-                            let res = api::patch_settings(patch);
+                            let res = api::patch_settings(patch.clone());
                             if res.is_ok() {
-                                let _ = tx_bg.send(BgMsg::SettingsSaved);
+                                let _ = tx_bg.send(BgMsg::SettingsSaved(patch));
+                                ctx_bg.request_repaint();
                                 if let Ok(ps) = api::get_provider_models(false) {
                                     let _ = tx_bg.send(BgMsg::ProviderStatus(ps));
                                 }
@@ -341,106 +447,9 @@ impl RoseApp {
                             }
                             res.map(|_| Some(toast))
                         }
-                        Action::RefreshProviders(force) => {
-                            let res = api::get_provider_models(force);
-                            let _ = tx_bg.send(BgMsg::ModelFetchDone);
-                            match res {
-                                Ok(ps) => {
-                                    let _ = tx_bg.send(BgMsg::ProviderStatus(ps));
-                                    Ok(Some("Providers & CLI models refreshed".to_string()))
-                                }
-                                Err(e) => Err(e),
-                            }
+                        Action::CaptureScreenshot(ws_root) => {
+                            api::capture_screenshot(&ws_root).map(Some)
                         }
-                        Action::FetchLiveModels(key) => {
-                            let res = api::fetch_live_models(&key);
-                            let _ = tx_bg.send(BgMsg::ModelFetchDone);
-                            match res {
-                                Ok(models) => {
-                                    let count = models.len();
-                                    let _ = tx_bg.send(BgMsg::LiveModels(models));
-                                    Ok(Some(format!("Found {count} live models")))
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                        Action::FetchInceptionModels(key) => {
-                            let res = api::fetch_inception_models(&key);
-                            let _ = tx_bg.send(BgMsg::ModelFetchDone);
-                            match res {
-                                Ok(models) => {
-                                    let count = models.len();
-                                    let _ = tx_bg.send(BgMsg::InceptionModels(models));
-                                    Ok(Some(format!("Found {count} Mercury models")))
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                        Action::FetchOpenRouterModels(key) => {
-                            let res = api::fetch_openrouter_models(&key);
-                            let _ = tx_bg.send(BgMsg::ModelFetchDone);
-                            match res {
-                                Ok(models) => {
-                                    let count = models.len();
-                                    let _ = tx_bg.send(BgMsg::OpenRouterModels(models));
-                                    if let Ok(ps) = api::get_provider_models(false) {
-                                        let _ = tx_bg.send(BgMsg::ProviderStatus(ps));
-                                    }
-                                    Ok(Some(format!("Loaded {count} OpenRouter models")))
-                                }
-                                Err(e) => Err(e),
-                            }
-                        }
-                        Action::FetchProviderModels { provider, payload } => {
-                            match api::fetch_provider_models(payload) {
-                                Ok(models) => {
-                                    let _ = tx_bg.send(BgMsg::ProviderModelsFetched {
-                                        provider,
-                                        models,
-                                        error: None,
-                                    });
-                                    Ok(None)
-                                }
-                                Err(err) => {
-                                    let _ = tx_bg.send(BgMsg::ProviderModelsFetched {
-                                        provider,
-                                        models: Vec::new(),
-                                        error: Some(err),
-                                    });
-                                    Ok(None)
-                                }
-                            }
-                        }
-                        Action::TestProvider { provider, payload } => {
-                            match api::test_provider(payload) {
-                                Ok(result) => {
-                                    let ok = result.ok;
-                                    let msg = if ok {
-                                        format!("{} connected ({}ms)", result.label, result.latency_ms)
-                                    } else {
-                                        result.error.clone()
-                                    };
-                                    let _ = tx_bg.send(BgMsg::ProviderTestDone { provider, result });
-                                    if ok {
-                                        Ok(Some(msg))
-                                    } else {
-                                        Err(msg)
-                                    }
-                                }
-                                Err(err) => {
-                                    let _ = tx_bg.send(BgMsg::ProviderTestDone {
-                                        provider,
-                                        result: ProviderTestResult {
-                                            ok: false,
-                                            error: err.clone(),
-                                            ..Default::default()
-                                        },
-                                    });
-                                    Err(err)
-                                }
-                            }
-                        }
-                        Action::CaptureScreenshot => api::capture_screenshot().map(|_| Some("Screen captured".to_string())),
                         Action::RunMultiAgent { objective, mode } => {
                             api::run_multi_agent(&objective, &mode).map(|_| Some("Multi-agent run started".to_string()))
                         }
@@ -456,7 +465,14 @@ impl RoseApp {
                             let _ = tx_bg.send(BgMsg::Skills(sk.skills));
                             Some("Skills refreshed".to_string())
                         }),
+                        Action::TestMicrophone(_)
+                        | Action::RefreshProviders(_)
+                        | Action::FetchProviderModels { .. }
+                        | Action::TestProvider { .. } => unreachable!(),
                     };
+                    if voice_request && res.is_err() {
+                        let _ = tx_bg.send(BgMsg::VoiceFailed);
+                    }
                     match res {
                         Ok(Some(msg)) => {
                             let _ = tx_bg.send(BgMsg::Toast { text: msg, is_err: false });
@@ -466,16 +482,24 @@ impl RoseApp {
                         }
                         Ok(None) => {}
                     }
-                    // Quick refresh after action
-                    if let Ok(snap) = api::get_snapshot() {
-                        let _ = tx_bg.send(BgMsg::Online(true));
-                        let _ = tx_bg.send(BgMsg::Snapshot(snap));
+                    ctx_bg.request_repaint();
+                    if !is_refresh_all {
+                        if let Ok(snap) = api::get_snapshot() {
+                            let _ = tx_bg.send(BgMsg::Online(true));
+                            let _ = tx_bg.send(BgMsg::Snapshot(snap));
+                            last_poll = Instant::now();
+                        } else {
+                            let _ = tx_bg.send(BgMsg::Online(false));
+                        }
                     }
-                    if let Ok(ov) = api::get_sessions() {
-                        let _ = tx_bg.send(BgMsg::Sessions {
-                            active: ov.active_session_id,
-                            list: ov.sessions,
-                        });
+                    if refresh_sessions {
+                        if let Ok(ov) = api::get_sessions() {
+                            let _ = tx_bg.send(BgMsg::Sessions {
+                                active: ov.active_session_id,
+                                list: ov.sessions,
+                            });
+                            last_slow = Instant::now();
+                        }
                     }
                     ctx_bg.request_repaint();
                 }
@@ -495,7 +519,7 @@ impl RoseApp {
                     ctx_bg.request_repaint();
                 }
 
-                // Slower sessions/skills poll
+                // Slower session poll
                 if last_slow.elapsed() >= Duration::from_secs(10) {
                     last_slow = Instant::now();
                     if let Ok(ov) = api::get_sessions() {
@@ -511,6 +535,17 @@ impl RoseApp {
             }
         });
 
+        Self::with_channels(theme, logo_tex, tx_action, rx_bg, stopping, spawned_backend)
+    }
+
+    fn with_channels(
+        theme: ThemeId,
+        logo_tex: Option<TextureHandle>,
+        tx_action: SyncSender<Action>,
+        rx_bg: Receiver<BgMsg>,
+        stopping: Arc<AtomicBool>,
+        spawned_backend: Arc<Mutex<Option<Child>>>,
+    ) -> Self {
         let initial_page = match std::env::var("ROSE_START_PAGE").as_deref() {
             Ok("chat") => Page::Chat,
             Ok("agents") => Page::Agents,
@@ -542,6 +577,7 @@ impl RoseApp {
             model_fetch_errors: HashMap::new(),
             fetched_models: HashMap::new(),
             model_auto_fetch_pending: HashMap::new(),
+            model_auto_fetch_inflight: HashMap::new(),
             model_auto_fetch_done: HashMap::new(),
             model_picker_open: None,
             model_picker_search: String::new(),
@@ -559,17 +595,24 @@ impl RoseApp {
             new_memory_text: String::new(),
             memory_filter: String::new(),
             search_open: false,
+            search_just_opened: false,
             search_query: String::new(),
             theme_popup_open: false,
+            theme_popup_just_opened: false,
             pinned: false,
             mode_idx: 0,
             voice_pending: None,
             orb_energy: 0.0,
             last_seen_wake_seq: 0,
             wake_initialized: false,
-            toast: None,
+            toasts: VecDeque::new(),
             logo_tex,
             tx_action,
+            queue_full: std::cell::Cell::new(false),
+            stopping,
+            compact: false,
+            settings_tab: 0,
+            testing_mic: false,
             rx_bg,
             spawned_backend,
             dwm_synced_theme: None,
@@ -577,15 +620,11 @@ impl RoseApp {
     }
 
     pub fn is_voice_active(&self) -> bool {
-        self.snapshot.live_connected
-            || matches!(
-                self.snapshot.state.as_str(),
-                "connecting" | "listening" | "speaking" | "acting"
-            )
+        self.snapshot.voice_active()
     }
 
     pub fn request_toggle_voice(&mut self) {
-        if self.voice_pending.is_some() {
+        if !self.online || self.voice_pending.is_some() {
             return;
         }
         let currently_active = self.is_voice_active();
@@ -593,8 +632,44 @@ impl RoseApp {
         self.send_action(Action::ToggleVoice(currently_active));
     }
 
+    fn push_toast(&mut self, text: String, is_err: bool) {
+        let ttl = if is_err { Duration::from_secs(6) } else { Duration::from_secs(3) };
+        let exp = Instant::now() + ttl;
+        if let Some(existing) = self.toasts.iter_mut().find(|(t, e, _)| t == &text && *e == is_err) {
+            existing.2 = exp;
+            return;
+        }
+        // Keep unread error toasts visible: evict oldest info toast first if full.
+        if self.toasts.len() >= 4 {
+            if let Some(pos) = self.toasts.iter().position(|(_, e, _)| !*e) {
+                self.toasts.remove(pos);
+            } else {
+                self.toasts.pop_front();
+            }
+        }
+        self.toasts.push_back((text, is_err, exp));
+    }
+
+    pub fn submit_chat(&mut self) {
+        let text = self.draft.trim();
+        if text.is_empty() { return; }
+        if !self.online {
+            self.push_toast("Waiting for the local server. Draft kept.".into(), true);
+        } else if self.tx_action.try_send(Action::SendChat(text.into())).is_ok() {
+            self.draft.clear();
+            self.page = Page::Chat;
+        } else {
+            self.queue_full.set(true);
+        }
+    }
+
     pub fn send_action(&self, action: Action) {
-        let _ = self.tx_action.send(action);
+        if let Action::SaveModelSettings(patch) = &action {
+            if !self.online || !self.model_draft.initialized || patch == &serde_json::json!({}) { return; }
+        }
+        if self.tx_action.try_send(action).is_err() {
+            self.queue_full.set(true);
+        }
     }
 
     pub fn set_theme(&mut self, ctx: &egui::Context, next: ThemeId) {
@@ -608,7 +683,7 @@ impl RoseApp {
         let (w, h) = WINDOW_MODES[self.mode_idx];
         ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(w, h)));
-        self.sidebar_open = w >= 760.0;
+        self.sidebar_open = w >= 900.0;
     }
 
     pub fn toggle_pin(&mut self, ctx: &egui::Context) {
@@ -645,11 +720,7 @@ impl RoseApp {
                             } else {
                                 ev.word.clone()
                             };
-                            self.toast = Some((
-                                format!("Wake detected: {phrase}"),
-                                false,
-                                Instant::now() + Duration::from_secs(3),
-                            ));
+                            self.push_toast(format!("Wake detected: {phrase}"), false);
                             self.orb_energy = 0.85;
                             crate::bring_to_front();
                         }
@@ -666,10 +737,14 @@ impl RoseApp {
                         }
                     }
                 }
-                BgMsg::VoiceStateHint { active, state } => {
-                    self.snapshot.live_connected = active;
-                    self.snapshot.state = state;
-                    self.voice_pending = None;
+                BgMsg::MicTestFinished => self.testing_mic = false,
+                BgMsg::VoiceFailed => self.voice_pending = None,
+                BgMsg::ChatFailed(text) => {
+                    if self.draft.is_empty() {
+                        self.draft = text;
+                    } else {
+                        self.draft = format!("{text}\n{}", self.draft);
+                    }
                 }
                 BgMsg::Sessions { active, list } => {
                     self.active_session_id = active;
@@ -678,23 +753,20 @@ impl RoseApp {
                 BgMsg::Skills(list) => self.skills = list,
                 BgMsg::Update(up) => self.update_info = up,
                 BgMsg::ProviderStatus(ps) => self.provider_status = ps,
-                BgMsg::SettingsSaved => {
-                    self.model_draft.dirty = false;
-                }
-                BgMsg::LiveModels(models) => {
-                    self.extra_live_models = models;
-                }
-                BgMsg::InceptionModels(models) => {
-                    self.extra_inception_models = models;
-                }
-                BgMsg::OpenRouterModels(models) => {
-                    self.extra_openrouter_models = models;
+                BgMsg::SettingsSaved(saved) => {
+                    // Keep edits typed after Save while the network was busy.
+                    self.model_draft.acknowledge(&saved);
+                    self.show_api_keys = false;
                 }
                 BgMsg::ProviderModelsFetched { provider, models, error } => {
                     self.model_fetch_busy_set.remove(&provider);
+                    let inflight_sig = self.model_auto_fetch_inflight.remove(&provider);
                     if let Some(err) = error {
                         self.model_fetch_errors.insert(provider, err);
                     } else {
+                        if let Some(sig) = inflight_sig {
+                            self.model_auto_fetch_done.insert(provider.clone(), sig);
+                        }
                         self.model_fetch_errors.remove(&provider);
                         match provider.as_str() {
                             "live" => self.extra_live_models = models.clone(),
@@ -716,23 +788,26 @@ impl RoseApp {
                 }
                 BgMsg::Online(ok) => self.online = ok,
                 BgMsg::Toast { text, is_err } => {
-                    if is_err {
-                        self.voice_pending = None;
-                    }
-                    self.toast = Some((text, is_err, Instant::now() + Duration::from_secs(3)));
+                    self.push_toast(text, is_err);
                 }
             }
         }
+        if self.queue_full.replace(false) {
+            self.testing_mic = false;
+            self.voice_pending = None;
+            self.model_fetch_busy_set.clear();
+            self.model_auto_fetch_inflight.clear();
+            self.model_fetch_busy = None;
+            self.provider_test_busy = None;
+            self.push_toast("Rose is busy. Try that action again.".into(), true);
+        }
         if let Some((_, started)) = self.voice_pending {
-            if started.elapsed() >= Duration::from_secs(8) {
+            if started.elapsed() >= Duration::from_secs(20) {
                 self.voice_pending = None;
             }
         }
-        if let Some((_, _, exp)) = &self.toast {
-            if Instant::now() >= *exp {
-                self.toast = None;
-            }
-        }
+        let now = Instant::now();
+        self.toasts.retain(|(_, _, exp)| now < *exp);
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -748,6 +823,7 @@ impl RoseApp {
         });
         if ctrl_k {
             self.search_open = !self.search_open;
+            self.search_just_opened = self.search_open;
             self.search_query.clear();
         }
         if alt_n {
@@ -782,6 +858,9 @@ impl RoseApp {
         if self.model_auto_fetch_done.get(provider) == Some(&signature) {
             return;
         }
+        if self.model_auto_fetch_inflight.get(provider) == Some(&signature) {
+            return;
+        }
         if let Some((_, existing_sig, _)) = self.model_auto_fetch_pending.get(provider) {
             if existing_sig == &signature {
                 return;
@@ -808,13 +887,27 @@ impl RoseApp {
         }
         for (prov, sig, payload) in due {
             self.model_auto_fetch_pending.remove(&prov);
-            self.model_auto_fetch_done.insert(prov.clone(), sig);
+            self.model_auto_fetch_inflight.insert(prov.clone(), sig);
             self.model_fetch_errors.remove(&prov);
             self.model_fetch_busy_set.insert(prov.clone());
             self.send_action(Action::FetchProviderModels { provider: prov, payload });
         }
         if let Some(wait) = next_wait {
             ctx.request_repaint_after(wait.min(Duration::from_millis(250)));
+        }
+    }
+
+    fn draw_page(&mut self, ui: &mut egui::Ui) {
+        match self.page {
+            Page::Dashboard => views::dashboard::draw_dashboard(self, ui),
+            Page::Chat => views::chat::draw_chat(self, ui),
+            Page::Agents => views::panels::draw_agents(self, ui),
+            Page::Automations => views::panels::draw_automations(self, ui),
+            Page::Skills => views::panels::draw_skills(self, ui),
+            Page::Memory => views::panels::draw_memory(self, ui),
+            Page::Tools => views::panels::draw_tools(self, ui),
+            Page::Voice => views::panels::draw_voice(self, ui),
+            Page::Settings => views::panels::draw_settings(self, ui),
         }
     }
 
@@ -831,7 +924,8 @@ impl RoseApp {
                     self.sidebar_open = true;
                 }
             }
-            if ui
+            if !self.compact {
+                if ui
                 .add(
                     egui::Label::new(
                         RichText::new("Workspace")
@@ -846,6 +940,7 @@ impl RoseApp {
             }
             let (cr, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
             icons::draw(ui.painter(), cr, Icon::ChevronRight, p.text_muted);
+            }
             ui.label(
                 RichText::new(self.page.title())
                     .font(FontId::proportional(13.5))
@@ -871,6 +966,7 @@ impl RoseApp {
                 );
                 if presp.on_hover_text("Change theme").clicked() {
                     self.theme_popup_open = !self.theme_popup_open;
+                    self.theme_popup_just_opened = self.theme_popup_open;
                 }
 
                 ui.add_space(4.0);
@@ -888,7 +984,7 @@ impl RoseApp {
                 ui.add_space(8.0);
 
                 // Search bar button (Ctrl K)
-                if ui.available_width() > 180.0 {
+                if ui.available_width() > 210.0 {
                     let (sr, sresp) = ui.allocate_exact_size(Vec2::new(206.0, 31.0), Sense::click());
                     ui.painter().rect(
                         sr,
@@ -923,6 +1019,7 @@ impl RoseApp {
                     );
                     if sresp.clicked() {
                         self.search_open = true;
+                        self.search_just_opened = true;
                         self.search_query.clear();
                     }
                 }
@@ -934,16 +1031,8 @@ impl RoseApp {
         if !self.theme_popup_open {
             return;
         }
-        // Smooth orb energy ramp for silky voice start/stop transition
-        let target_energy = if self.voice_pending.map(|(t, _)| t).unwrap_or(self.is_voice_active()) {
-            0.58 + 0.32 * (ctx.input(|i| i.time) * 3.8).sin() as f32
-        } else {
-            0.0
-        };
-        self.orb_energy += (target_energy - self.orb_energy) * 0.14;
-
         let p = self.theme.palette();
-        egui::Window::new("Themes")
+        let win_resp = egui::Window::new("Themes")
             .title_bar(false)
             .resizable(false)
             .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, 56.0))
@@ -979,22 +1068,29 @@ impl RoseApp {
                     }
                 }
             });
+        if self.theme_popup_just_opened {
+            self.theme_popup_just_opened = false;
+        } else if let Some(inner) = win_resp {
+            let clicked_outside = ctx.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer
+                        .interact_pos()
+                        .map(|pos| !inner.response.rect.contains(pos))
+                        .unwrap_or(false)
+            });
+            if clicked_outside {
+                self.theme_popup_open = false;
+            }
+        }
     }
 
     fn draw_search_modal(&mut self, ctx: &egui::Context) {
         if !self.search_open {
             return;
         }
-        // Smooth orb energy ramp for silky voice start/stop transition
-        let target_energy = if self.voice_pending.map(|(t, _)| t).unwrap_or(self.is_voice_active()) {
-            0.58 + 0.32 * (ctx.input(|i| i.time) * 3.8).sin() as f32
-        } else {
-            0.0
-        };
-        self.orb_energy += (target_energy - self.orb_energy) * 0.14;
-
         let p = self.theme.palette();
-        egui::Window::new("Quick Search")
+        let mut enter_action: Option<Box<dyn FnOnce(&mut RoseApp)>> = None;
+        let win_resp = egui::Window::new("Quick Search")
             .title_bar(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 90.0))
@@ -1013,11 +1109,14 @@ impl RoseApp {
                         .desired_width(f32::INFINITY)
                         .font(FontId::proportional(14.5)),
                 );
-                resp.request_focus();
+                if self.search_just_opened {
+                    resp.request_focus();
+                }
+                let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(6.0);
-                let q = self.search_query.to_lowercase();
+                let q = self.search_query.trim().to_lowercase();
                 let pages = [
                     Page::Dashboard,
                     Page::Chat,
@@ -1029,8 +1128,16 @@ impl RoseApp {
                     Page::Voice,
                     Page::Settings,
                 ];
+                let mut any_match = false;
                 for pg in pages {
                     if q.is_empty() || pg.title().to_lowercase().contains(&q) {
+                        any_match = true;
+                        if enter_action.is_none() {
+                            enter_action = Some(Box::new(move |app: &mut RoseApp| {
+                                app.page = pg;
+                                app.search_open = false;
+                            }));
+                        }
                         if ui
                             .selectable_label(self.page == pg, pg.title())
                             .clicked()
@@ -1043,20 +1150,87 @@ impl RoseApp {
                 for s in self.sessions.clone() {
                     let t = s.display_title();
                     if !q.is_empty() && t.to_lowercase().contains(&q) {
+                        any_match = true;
+                        let sid = s.session_id.clone();
+                        if enter_action.is_none() {
+                            let sid_enter = sid.clone();
+                            enter_action = Some(Box::new(move |app: &mut RoseApp| {
+                                app.send_action(Action::SwitchSession(sid_enter));
+                                app.page = Page::Chat;
+                                app.search_open = false;
+                            }));
+                        }
                         if ui.selectable_label(false, format!("Chat · {t}")).clicked() {
-                            self.send_action(Action::SwitchSession(s.session_id));
+                            self.send_action(Action::SwitchSession(sid));
                             self.page = Page::Chat;
                             self.search_open = false;
                         }
                     }
                 }
+                if !q.is_empty() {
+                    let matching_skills: Vec<String> = self
+                        .skills
+                        .iter()
+                        .filter(|sk| {
+                            sk.name.to_lowercase().contains(&q)
+                                || sk.description.to_lowercase().contains(&q)
+                        })
+                        .take(8)
+                        .map(|sk| sk.name.clone())
+                        .collect();
+                    for name in matching_skills {
+                        any_match = true;
+                        if enter_action.is_none() {
+                            enter_action = Some(Box::new(|app: &mut RoseApp| {
+                                app.page = Page::Skills;
+                                app.search_open = false;
+                            }));
+                        }
+                        if ui.selectable_label(false, format!("Skill · {name}")).clicked() {
+                            self.page = Page::Skills;
+                            self.search_open = false;
+                        }
+                    }
+                }
+                if !any_match {
+                    ui.label(
+                        RichText::new("No matching pages, chats, or skills.")
+                            .font(FontId::proportional(12.2))
+                            .color(p.text_muted),
+                    );
+                }
+                if enter_pressed {
+                    if let Some(act) = enter_action.take() {
+                        act(self);
+                    }
+                }
             });
+        if self.search_just_opened {
+            self.search_just_opened = false;
+        } else if self.search_open {
+            if let Some(inner) = win_resp {
+                let clicked_outside = ctx.input(|i| {
+                    i.pointer.any_pressed()
+                        && i.pointer
+                            .interact_pos()
+                            .map(|pos| !inner.response.rect.contains(pos))
+                            .unwrap_or(false)
+                });
+                if clicked_outside {
+                    self.search_open = false;
+                }
+            }
+        }
     }
 }
 
 impl eframe::App for RoseApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_bg();
+        if self.page != Page::Settings {
+            self.show_api_keys = false;
+            self.model_picker_open = None;
+        }
         self.process_due_model_fetches(ctx);
         self.handle_shortcuts(ctx);
 
@@ -1065,25 +1239,32 @@ impl eframe::App for RoseApp {
             crate::sync_native_titlebar(self.theme);
         }
 
-        // Smooth orb energy ramp for silky voice start/stop transition
-        let target_energy = if self.voice_pending.map(|(t, _)| t).unwrap_or(self.is_voice_active()) {
-            0.58 + 0.32 * (ctx.input(|i| i.time) * 3.8).sin() as f32
-        } else {
-            0.0
-        };
-        self.orb_energy += (target_energy - self.orb_energy) * 0.14;
+        let compact = ctx.screen_rect().width() < 900.0;
+        if compact != self.compact {
+            self.sidebar_open = !compact;
+            self.compact = compact;
+        }
 
-        // Smooth orb energy ramp for silky voice start/stop transition
-        let target_energy = if self.voice_pending.map(|(t, _)| t).unwrap_or(self.is_voice_active()) {
+        // Smooth dt-based exponential orb energy ramp for silky voice start/stop transition
+        let orb_on = self.voice_pending.map(|(t, _)| t).unwrap_or(self.is_voice_active());
+        let target_energy = if orb_on {
             0.58 + 0.32 * (ctx.input(|i| i.time) * 3.8).sin() as f32
         } else {
             0.0
         };
-        self.orb_energy += (target_energy - self.orb_energy) * 0.14;
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.2);
+        let alpha = 1.0 - (-8.0 * dt).exp();
+        self.orb_energy += (target_energy - self.orb_energy) * alpha;
+        if !orb_on && self.orb_energy < 0.005 {
+            self.orb_energy = 0.0;
+        }
 
         let p = self.theme.palette();
 
-        // Sidebar panel (exact photo proportions)
+        // At small widths the menu occupies its own view, never a sliver
+        // beside an overflowing composer.
+        let menu_only = self.compact && self.sidebar_open;
+        let current_page = self.page;
         if self.sidebar_open {
             egui::SidePanel::left("rose_sidebar")
                 .exact_width(248.0)
@@ -1096,8 +1277,21 @@ impl eframe::App for RoseApp {
                 )
                 .show(ctx, |ui| {
                     let logo = self.logo_tex.clone();
-                    views::sidebar::draw_sidebar(self, ui, logo.as_ref());
+                    egui::ScrollArea::vertical().id_salt("nav_scroll").show(ui, |ui| {
+                        views::sidebar::draw_sidebar(self, ui, logo.as_ref());
+                    });
                 });
+        }
+
+        if menu_only {
+            if self.page != current_page || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.sidebar_open = false;
+            }
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let response = ui.allocate_rect(ui.max_rect(), Sense::click());
+                if response.clicked() { self.sidebar_open = false; }
+            });
+            return;
         }
 
         // Top workspace header bar
@@ -1107,7 +1301,7 @@ impl eframe::App for RoseApp {
                 egui::Frame::new()
                     .fill(p.bg_root)
                     .stroke(Stroke::new(1.0_f32, p.border))
-                    .inner_margin(egui::Margin::symmetric(24, 12)),
+                    .inner_margin(egui::Margin::symmetric(if compact { 12 } else { 24 }, 12)),
             )
             .show(ctx, |ui| {
                 self.draw_topbar(ui);
@@ -1118,44 +1312,71 @@ impl eframe::App for RoseApp {
             .frame(
                 egui::Frame::new()
                     .fill(p.bg_root)
-                    .inner_margin(egui::Margin::symmetric(28, 16)),
+                    .inner_margin(egui::Margin::symmetric(if compact { 12 } else { 28 }, 16)),
             )
-            .show(ctx, |ui| match self.page {
-                Page::Dashboard => views::dashboard::draw_dashboard(self, ui),
-                Page::Chat => views::chat::draw_chat(self, ui),
-                Page::Agents => views::panels::draw_agents(self, ui),
-                Page::Automations => views::panels::draw_automations(self, ui),
-                Page::Skills => views::panels::draw_skills(self, ui),
-                Page::Memory => views::panels::draw_memory(self, ui),
-                Page::Tools => views::panels::draw_tools(self, ui),
-                Page::Voice => views::panels::draw_voice(self, ui),
-                Page::Settings => views::panels::draw_settings(self, ui),
-            });
+            .show(ctx, |ui| self.draw_page(ui));
 
         self.draw_theme_popup(ctx);
         self.draw_search_modal(ctx);
 
-        // Toast popup
-        if let Some((text, is_err, _)) = &self.toast {
-            let tc = if *is_err { p.bad } else { p.good };
-            egui::Area::new(egui::Id::new("rose_toast"))
+        // Stacked toast popups (preserves unread error toasts)
+        if !self.toasts.is_empty() {
+            let now = Instant::now();
+            if let Some(next_exp) = self.toasts.iter().map(|(_, _, e)| *e).min() {
+                ctx.request_repaint_after(next_exp.saturating_duration_since(now));
+            }
+            let items: Vec<(usize, String, bool)> = self
+                .toasts
+                .iter()
+                .enumerate()
+                .map(|(i, (t, e, _))| (i, t.clone(), *e))
+                .collect();
+            let mut dismiss: Option<usize> = None;
+            egui::Area::new(egui::Id::new("rose_toasts"))
                 .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-20.0, -20.0))
                 .show(ctx, |ui| {
-                    egui::Frame::new()
-                        .fill(p.bg_elevated)
-                        .stroke(Stroke::new(1.0_f32, tc))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(14, 9))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(text).color(p.text_primary));
-                        });
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        for (idx, text, is_err) in items {
+                            let tc = if is_err { p.bad } else { p.good };
+                            let resp = egui::Frame::new()
+                                .fill(p.bg_elevated)
+                                .stroke(Stroke::new(1.0_f32, tc))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(14, 9))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(text).color(p.text_primary),
+                                            )
+                                            .wrap(),
+                                        );
+                                        if ui
+                                            .small_button(RichText::new("×").color(p.text_muted))
+                                            .clicked()
+                                        {
+                                            dismiss = Some(idx);
+                                        }
+                                    });
+                                });
+                            if resp.response.clicked() {
+                                dismiss = Some(idx);
+                            }
+                        }
+                    });
                 });
+            if let Some(idx) = dismiss {
+                self.toasts.remove(idx);
+            }
         }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stopping.store(true, Ordering::Release);
         if let Ok(mut guard) = self.spawned_backend.lock() {
             if let Some(mut child) = guard.take() {
+                if !matches!(child.try_wait(), Ok(None)) { return; }
                 let pid = child.id();
                 use std::os::windows::process::CommandExt;
                 let _ = std::process::Command::new("taskkill")
@@ -1163,7 +1384,76 @@ impl eframe::App for RoseApp {
                     .creation_flags(0x0800_0000)
                     .status();
                 let _ = child.kill();
+                let _ = child.wait();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (RoseApp, SyncSender<BgMsg>, Receiver<Action>) {
+        let (tx, requests) = mpsc::sync_channel(1);
+        let (messages, rx) = mpsc::sync_channel(12);
+        let mut app = RoseApp::with_channels(ThemeId::Dark, None, tx, rx,
+            Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None)));
+        messages.send(BgMsg::Online(true)).unwrap();
+        messages.send(BgMsg::Snapshot(Snapshot::default())).unwrap();
+        app.drain_bg();
+        (app, messages, requests)
+    }
+
+    #[test]
+    fn native_pages_render_at_compact_and_desktop_sizes() {
+        let (mut app, _messages, _requests) = fixture();
+        let ctx = egui::Context::default();
+        apply_egui_theme(&ctx, app.theme);
+        for width in [356.0, 560.0, 920.0] {
+            for page in [Page::Dashboard, Page::Chat, Page::Voice, Page::Agents,
+                         Page::Automations, Page::Memory, Page::Tools, Page::Skills, Page::Settings] {
+                app.page = page;
+                let tabs = if page == Page::Settings { 5 } else { 1 };
+                for tab in 0..tabs {
+                    app.settings_tab = tab;
+                    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 540.0));
+                    let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    let output = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| app.draw_page(ui));
+                    });
+                    assert!(!output.shapes.is_empty(), "{} at {width}", page.title());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn busy_or_offline_keeps_the_chat_draft() {
+        let (mut app, _messages, requests) = fixture();
+        app.draft = "first".into();
+        app.submit_chat();
+        assert!(app.draft.is_empty());
+        app.draft = "second".into();
+        app.submit_chat();
+        assert_eq!(app.draft, "second");
+        assert!(matches!(requests.try_recv(), Ok(Action::SendChat(s)) if s == "first"));
+        app.online = false;
+        app.submit_chat();
+        assert_eq!(app.draft, "second");
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn repeated_voice_clicks_wait_for_confirmation() {
+        let (mut app, messages, requests) = fixture();
+        app.request_toggle_voice();
+        app.request_toggle_voice();
+        assert!(matches!(requests.try_recv(), Ok(Action::ToggleVoice(false))));
+        assert!(requests.try_recv().is_err());
+        assert!(!app.is_voice_active());
+        messages.send(BgMsg::VoiceFailed).unwrap();
+        app.drain_bg();
+        assert!(app.voice_pending.is_none());
     }
 }

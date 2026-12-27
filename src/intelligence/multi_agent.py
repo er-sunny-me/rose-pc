@@ -434,7 +434,7 @@ class ModelManager:
                     forced = fm
             except Exception:
                 pass
-        if forced in ("gemini_flash", "local_heuristic", "mercury"):
+        if forced in ("gemini_flash", "gemini", "local_heuristic", "mercury"):
             return None
         pool: List[Dict[str, Any]] = []
         with self._lock:
@@ -467,14 +467,17 @@ class ModelManager:
         requested: Optional[str] = None,
     ) -> Dict[str, Any]:
         with self._lock:
-            if requested and requested in self.registry:
-                spec = self.registry[requested]
+            req_key = requested
+            if req_key == "gemini" and "gemini" not in self.registry and "gemini_flash" in self.registry:
+                req_key = "gemini_flash"
+            if req_key and req_key in self.registry:
+                spec = self.registry[req_key]
                 pricing = str(spec.get("pricing", "unknown")).lower()
                 if free_only and pricing not in ("free", "local"):
                     raise PermissionError(
-                        f"FREE_ONLY mode blocked model '{requested}' (pricing={pricing})."
+                        f"FREE_ONLY mode blocked model '{req_key}' (pricing={pricing})."
                     )
-                return {**spec, "key": requested, "modelId": self._resolved_model_id(requested, spec)}
+                return {**spec, "key": req_key, "modelId": self._resolved_model_id(req_key, spec)}
 
         if role == "judge":
             ext = self._judge_external_pool()
@@ -496,16 +499,22 @@ class ModelManager:
                 avail_map = {}
 
         pref_key = str(keys.get(f"{role}_model", "") or "").strip().lower()
+        if pref_key == "gemini":
+            pref_key = "gemini_flash"
         if pref_key and pref_key != "auto":
             with self._lock:
                 pref_spec = self.registry.get(pref_key)
             if pref_spec is not None:
                 prov = str(pref_spec.get("provider", pref_key)).lower()
                 is_up = bool(pref_spec.get("healthy", True))
-                if prov != "local_heuristic":
+                if prov not in ("local", "local_heuristic"):
                     is_up = is_up and bool(avail_map.get(prov, prov in ("gemini", "mercury", "hermes")))
                 pricing = str(pref_spec.get("pricing", "unknown")).lower()
-                explicit_ok = (not free_only) or (pricing in ("free", "local")) or (prov in EXTERNAL_JUDGE_PROVIDERS)
+                explicit_ok = (
+                    (not free_only)
+                    or (pricing in ("free", "local"))
+                    or (role == "judge" and prov in EXTERNAL_JUDGE_PROVIDERS)
+                )
                 if is_up and explicit_ok:
                     return {**pref_spec, "key": pref_key, "modelId": self._resolved_model_id(pref_key, pref_spec)}
 
@@ -555,13 +564,13 @@ class PolicyEngine:
         self.config = config
         self.approval_level_getter = approval_level_getter or (lambda: "balanced")
 
-    def check_model_allowed(self, model_spec: Dict[str, Any]) -> None:
+    def check_model_allowed(self, model_spec: Dict[str, Any], role: Optional[str] = None) -> None:
         pricing = str(model_spec.get("pricing", "unknown")).lower()
         if self.config.free_only and pricing not in ("free", "local"):
             # Judge exception: external providers only reach this check via
             # the authed Judge pool (ModelManager._judge_external_pool) or
             # with FREE_ONLY off — both are explicit user opt-ins.
-            if str(model_spec.get("provider", "")).lower() in EXTERNAL_JUDGE_PROVIDERS:
+            if (role is None or role == "judge") and str(model_spec.get("provider", "")).lower() in EXTERNAL_JUDGE_PROVIDERS:
                 return
             raise PermissionError(
                 f"FREE_ONLY policy rejected model '{model_spec.get('modelId')}' (pricing={pricing})."
@@ -1133,7 +1142,7 @@ class MultiAgentCoordinator:
 
         model_key = task["assignedModel"]
         spec = self.model_manager.registry.get(model_key, {"modelId": model_key, "pricing": "free"})
-        self.policy.check_model_allowed(spec)
+        self.policy.check_model_allowed(spec, role=role)
 
         with self._lock:
             if model_calls_counter[0] >= self.config.max_model_calls_per_request:
@@ -1384,8 +1393,10 @@ class MultiAgentCoordinator:
                 res_obj = sub.get("result") if isinstance(sub.get("result"), dict) else {}
                 body = str(res_obj.get("text") or res_obj.get("output") or res_obj.get("summary") or "").strip()
                 used_prov = str(sub.get("provider") or model_key)
+                is_fallback_err = used_prov == "local_heuristic_fallback"
                 return {
-                    "ok": bool(sub.get("ok", True) and body),
+                    "ok": bool(sub.get("ok", False) and body and not is_fallback_err),
+                    "verified": bool(sub.get("ok", False) and body and not is_fallback_err),
                     "provider": used_prov,
                     "requestedProvider": model_key,
                     "modelId": model_id,
@@ -1567,9 +1578,14 @@ class MultiAgentCoordinator:
                 retries=min(1, self.config.max_retries_per_task),
                 preferred_provider=pref,
             )
+            res_obj = sub.get("result") if isinstance(sub.get("result"), dict) else {}
+            used_prov = str(sub.get("provider") or model_key)
+            has_content = bool(str(res_obj.get("text") or res_obj.get("output") or res_obj.get("summary") or "").strip())
+            is_ok = bool(sub.get("ok", False) and has_content and used_prov != "local_heuristic_fallback")
             return {
-                "ok": bool(sub.get("ok", True)),
-                "provider": sub.get("provider", model_key),
+                "ok": is_ok,
+                "verified": is_ok,
+                "provider": used_prov,
                 "data": sub.get("result"),
             }
 
@@ -1623,6 +1639,7 @@ class MultiAgentCoordinator:
         with self._lock:
             self._runs[rid] = record
             self._cancel_flags[rid] = cancel_ev
+            self._prune_runs_locked(max_runs=100)
         self._checkpoint(record)
 
         if background:
@@ -1911,6 +1928,19 @@ class MultiAgentCoordinator:
         task["status"] = "FAILED"
         task["error"] = last_err or "Task failed after bounded retries"
         task["updatedAt"] = int(time.time() * 1000)
+
+    def _prune_runs_locked(self, max_runs: int = 100) -> None:
+        """Evict oldest completed/failed/cancelled runs while preserving active ones."""
+        if len(self._runs) <= max_runs:
+            return
+        terminal = ("COMPLETED", "FAILED", "CANCELLED", "PARTIAL")
+        for rid in list(self._runs.keys()):
+            if len(self._runs) <= max_runs:
+                break
+            st = str((self._runs.get(rid) or {}).get("status") or "")
+            if st in terminal:
+                self._runs.pop(rid, None)
+                self._cancel_flags.pop(rid, None)
 
     @staticmethod
     def _public_record(rec: Dict[str, Any]) -> Dict[str, Any]:

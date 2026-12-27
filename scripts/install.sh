@@ -138,14 +138,14 @@ EOF
         *) warn "Global command installed at $bin_dir/rose - add $bin_dir to your PATH, then open a new terminal: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
     esac
 
-    warn "Note: desktop control, OCR and the password vault do not work on Linux/macOS yet - they are planned for a future update. Dashboard/chat run here."
+    warn "Note: desktop control, OCR and the password vault do not work on Linux/macOS yet - they are planned for a future update. The API server/chat run here (open the Rose Rust desktop UI where available)."
     printf '\033[32mRose AI is installed at: %s\033[0m\n' "$TARGET"
 
     if [ "${ROSE_NO_LAUNCH:-0}" != "1" ]; then
-        step "Launching Rose AI (dashboard)..."
+        step "Launching Rose AI API server..."
         cd "$TARGET"
         nohup "$venv/bin/python" app.py >/dev/null 2>&1 &
-        step "Dashboard: http://127.0.0.1:8765"
+        step "API server: http://127.0.0.1:8765 (connect via the Rose Rust desktop UI)"
     fi
 }
 

@@ -135,6 +135,8 @@ class PersonalUserModel:
             ).fetchone()
             if not row:
                 return {"ok": False, "error": f"User model entry #{entry_id} not found"}
+            if DISALLOWED_SENSITIVE_TOPICS_RE.search(f"{row['model_key']} {v}"):
+                return {"ok": False, "blocked": True, "error": "Refusing to infer/store sensitive personal traits."}
             hist = json.loads(row["correction_history_json"] or "[]")
             hist.append(
                 {

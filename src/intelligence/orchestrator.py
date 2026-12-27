@@ -579,6 +579,8 @@ class IntelligenceModelOrchestrator:
                 llm_routes = []
             elif forced == "gemini_flash" and "gemini" in llm_routes:
                 llm_routes = ["gemini"] + [p for p in llm_routes if p != "gemini"]
+            elif forced == "mercury" and "mercury" in llm_routes:
+                llm_routes = ["mercury"] + [p for p in llm_routes if p != "mercury"]
             elif forced in EXTERNAL_PROVIDER_ORDER and forced in llm_routes:
                 llm_routes = [forced] + [p for p in llm_routes if p != forced]
         elif preferred_provider and preferred_provider in llm_routes:

@@ -521,6 +521,26 @@ def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
 
     threading.Thread(target=ws_reader, daemon=True, name="RoseHudWsSync").start()
 
+    root_ref: List[Any] = [None]
+
+    def _clean_tk_exit() -> None:
+        shared["stop"] = True
+        r = root_ref[0]
+        if r is not None:
+            def _quit_destroy() -> None:
+                try:
+                    r.quit()
+                except Exception:
+                    pass
+                try:
+                    r.destroy()
+                except Exception:
+                    pass
+            try:
+                r.after(0, _quit_destroy)
+            except Exception:
+                pass
+
     def backend_watchdog() -> None:
         """Exit when our backend dies or a new one takes over, so a
         restart never leaves two Roses floating (11 Dec 2026)."""
@@ -549,8 +569,8 @@ def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
             elif decision == "stay" and health_pid is not None:
                 last_ok = time.time()
             elif decision == "exit":
-                shared["stop"] = True
-                os._exit(0)
+                _clean_tk_exit()
+                return
 
     threading.Thread(target=backend_watchdog, daemon=True, name="RoseHudWatchdog").start()
 
@@ -581,6 +601,7 @@ def run_standalone_widget(http_port: int, ws_port: int, inp_path: str) -> None:
 
     renderer = RosePuppetRenderer(inp_path, width=196, height=180)
     root = tk.Tk()
+    root_ref[0] = root
     root.title("Rose 2D HUD")
     root.overrideredirect(True)
     root.wm_attributes("-topmost", True)

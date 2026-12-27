@@ -29,6 +29,7 @@ clients at session start without touching audio plumbing:
 import array
 import asyncio
 import base64
+from collections import deque
 import json
 import logging
 import threading
@@ -46,6 +47,7 @@ logger = logging.getLogger(__name__)
 WS_BASE = "wss://api.openai.com/v1/realtime"
 DEFAULT_MODEL = "gpt-realtime-2.1"
 RECONNECT_DELAYS = (1, 2, 4)
+_MAX_HANDLED_CALL_IDS = 512
 
 
 def upsample_pcm16_16k_to_24k(pcm: bytes) -> bytes:
@@ -147,6 +149,7 @@ class OpenAIRealtimePcClient:
         self._send_lock: Optional[asyncio.Lock] = None
         self._tool_tasks: set = set()
         self._handled_call_ids: set = set()
+        self._handled_call_order: deque = deque()
         self._in_transcript = ""
         self._out_transcript = ""
         self._retry_stop: Optional[asyncio.Event] = None
@@ -158,7 +161,12 @@ class OpenAIRealtimePcClient:
     def _instructions(self, settings: PcSettings, memory_context: str) -> str:
         # Same persona/rules as the Gemini session, so Rose behaves the
         # same whichever voice provider is picked.
-        return GeminiLivePcClient._build_system_prompt(self, settings, memory_context)
+        base = GeminiLivePcClient._build_system_prompt(self, settings, memory_context)
+        return (
+            base
+            + "\n\nNOTE (OpenAI Realtime mode): Live video frames are NOT streamed in Realtime mode. "
+            "Use `get_screen_state` or screenshot tools whenever you need to see the screen."
+        )
 
     async def run_session(self, settings: PcSettings, memory_context: str = "") -> None:
         self._loop = asyncio.get_running_loop()
@@ -167,6 +175,7 @@ class OpenAIRealtimePcClient:
         self.audio_frames_sent = 0
         self.audio_frames_dropped = 0
         self._handled_call_ids = set()
+        self._handled_call_order = deque()
 
         key = (settings.openai_api_key or "").strip()
         if not key:
@@ -309,7 +318,7 @@ class OpenAIRealtimePcClient:
             )
             raise RuntimeError(f"OpenAI Realtime error: {message}")
 
-        if etype in ("session.created", "session.updated"):
+        if etype == "session.updated":
             if not self._setup_complete:
                 self._setup_complete = True
                 if self.on_setup_complete:
@@ -407,6 +416,9 @@ class OpenAIRealtimePcClient:
             return
         if call_id:
             self._handled_call_ids.add(call_id)
+            self._handled_call_order.append(call_id)
+            while len(self._handled_call_order) > _MAX_HANDLED_CALL_IDS:
+                self._handled_call_ids.discard(self._handled_call_order.popleft())
         args: Dict[str, Any] = {}
         if isinstance(raw_args, str) and raw_args.strip():
             try:
@@ -464,7 +476,6 @@ class OpenAIRealtimePcClient:
             if pcm16k:
                 self.audio_frames_dropped += 1
             return
-        self.audio_frames_sent += 1
         payload = {
             "type": "input_audio_buffer.append",
             "audio": base64.b64encode(upsample_pcm16_16k_to_24k(pcm16k)).decode(
@@ -512,13 +523,17 @@ class OpenAIRealtimePcClient:
                 except Exception:
                     pass
 
+        send_coro = _send()
         try:
-            future = asyncio.run_coroutine_threadsafe(_send(), loop)
+            future = asyncio.run_coroutine_threadsafe(send_coro, loop)
         except RuntimeError:
+            send_coro.close()
             if media:
+                self.audio_frames_dropped += 1
                 self._media_slots.release()
             return
         if media:
+            self.audio_frames_sent += 1
             future.add_done_callback(lambda _: self._media_slots.release())
 
     def stop(self) -> None:

@@ -79,7 +79,7 @@ def compute_gemini_embedding(text: str, api_key: str) -> Optional[List[float]]:
     try:
         url = (
             "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"gemini-embedding-001:embedContent?key={urllib.parse.quote(key)}"
+            "gemini-embedding-001:embedContent"
         )
         body = json.dumps(
             {
@@ -90,7 +90,7 @@ def compute_gemini_embedding(text: str, api_key: str) -> Optional[List[float]]:
         req = urllib.request.Request(
             url,
             data=body,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "x-goog-api-key": key},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=8) as resp:
@@ -153,6 +153,16 @@ def _effective_importance(importance: int, last_touch_ms: int, now_ms: int,
 DEDUP_SIMILARITY = 0.93
 
 
+def _format_next_run(next_run_ms: int, timezone: Optional[str] = None) -> str:
+    tz = resolve_timezone(timezone)
+    dt = (
+        datetime.fromtimestamp(next_run_ms / 1000.0, tz=tz)
+        if tz is not None
+        else datetime.fromtimestamp(next_run_ms / 1000.0)
+    )
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
 def _match_cron_field(field: str, value: int) -> bool:
     field = field.strip()
     if field == "*":
@@ -160,7 +170,9 @@ def _match_cron_field(field: str, value: int) -> bool:
     for part in field.split(","):
         part = part.strip()
         if part.startswith("*/"):
-            step = max(1, int(part[2:]))
+            step = int(part[2:])
+            if step <= 0:
+                raise ValueError(f"Invalid cron step value: {part}")
             if value % step == 0:
                 return True
         elif "-" in part:
@@ -285,12 +297,19 @@ def _compute_next_run_ms_plain(
         candidate = now_dt.replace(second=0, microsecond=0) + timedelta(minutes=1)
         for _ in range(60 * 24 * 35):  # search up to 35 days ahead
             py_dow = (candidate.weekday() + 1) % 7  # 0=Sunday..6=Saturday
+            dom_match = _match_cron_field(dom_f, candidate.day)
+            dow_match = _match_cron_field(dow_f, py_dow)
+            # Standard cron semantics: when both DOM and DOW are restricted
+            # (neither is '*'), match if either matches (OR); otherwise AND.
+            if dom_f.strip() != "*" and dow_f.strip() != "*":
+                day_match = dom_match or dow_match
+            else:
+                day_match = dom_match and dow_match
             if (
                 _match_cron_field(m_f, candidate.minute)
                 and _match_cron_field(h_f, candidate.hour)
-                and _match_cron_field(dom_f, candidate.day)
                 and _match_cron_field(mon_f, candidate.month)
-                and _match_cron_field(dow_f, py_dow)
+                and day_match
             ):
                 nxt = wall_to_epoch_ms(
                     candidate.year, candidate.month, candidate.day,
@@ -1352,7 +1371,7 @@ class MemoryVectorStore:
             "id": jid,
             "title": title,
             "nextRunAt": next_run,
-            "nextRunFormatted": datetime.fromtimestamp(next_run / 1000.0).strftime("%Y-%m-%d %H:%M:%S"),
+            "nextRunFormatted": _format_next_run(next_run, zone),
             "activeHours": stored_window,
             "timezone": zone,
             "staggerMs": stagger,
@@ -1371,7 +1390,7 @@ class MemoryVectorStore:
         out = []
         for r in rows:
             d = dict(r)
-            d["nextRunFormatted"] = datetime.fromtimestamp(r["next_run_at"] / 1000.0).strftime("%Y-%m-%d %H:%M:%S")
+            d["nextRunFormatted"] = _format_next_run(r["next_run_at"], d.get("timezone"))
             out.append(d)
         return out
 
@@ -1390,9 +1409,7 @@ class MemoryVectorStore:
         if row is None:
             return None
         d = dict(row)
-        d["nextRunFormatted"] = datetime.fromtimestamp(
-            row["next_run_at"] / 1000.0
-        ).strftime("%Y-%m-%d %H:%M:%S")
+        d["nextRunFormatted"] = _format_next_run(row["next_run_at"], d.get("timezone"))
         return d
 
     def mark_cron_job_fired(self, job_id: int, now_ms: Optional[int] = None,
@@ -2024,9 +2041,7 @@ class MemoryVectorStore:
                     "id": cur["id"],
                     "title": cur["title"],
                     "nextRunAt": cur["next_run_at"],
-                    "nextRunFormatted": datetime.fromtimestamp(
-                        cur["next_run_at"] / 1000.0
-                    ).strftime("%Y-%m-%d %H:%M:%S"),
+                    "nextRunFormatted": _format_next_run(cur["next_run_at"], cur.get("timezone")),
                     "activeHours": cur["active_hours"],
                     "timezone": cur["timezone"],
                     "staggerMs": cur["stagger_ms"],
@@ -2076,9 +2091,7 @@ class MemoryVectorStore:
             "id": updated["id"],
             "title": updated["title"],
             "nextRunAt": updated["next_run_at"],
-            "nextRunFormatted": datetime.fromtimestamp(
-                updated["next_run_at"] / 1000.0
-            ).strftime("%Y-%m-%d %H:%M:%S"),
+            "nextRunFormatted": _format_next_run(updated["next_run_at"], updated.get("timezone")),
             "activeHours": updated["active_hours"],
             "timezone": updated["timezone"],
             "staggerMs": updated["stagger_ms"],
@@ -2327,7 +2340,8 @@ class MemoryVectorStore:
             ).fetchone()
             if row is None:
                 return False
-            conn.execute("DELETE FROM cron_runs WHERE job_id=?", (job_id,))
+            conn.execute("DELETE FROM cron_runs WHERE job_id=?", (int(job_id),))
+            conn.execute("DELETE FROM cron_manual_runs WHERE job_id=?", (int(job_id),))
             conn.execute("DELETE FROM cron_jobs WHERE id = ?", (int(job_id),))
             job = dict(row)
         self._emit_cron_event(CRON_JOB_DELETED, job_event_payload(job))
@@ -2492,13 +2506,15 @@ class MemoryVectorStore:
                         # loop fires from therefore carries the pre-claim
                         # count; the spend updates the row, not this dict.
                     except Exception:
-                        # A broken schedule disables the job; the
-                        # stamp stays untouched — the job never ran
-                        # (Run 114: only a fire stamps last_run_at).
+                        # A broken schedule disables the job and must NOT be
+                        # returned as due; the stamp stays untouched — the job
+                        # never ran (Run 114: only a fire stamps last_run_at).
+                        due.pop()
                         conn.execute(
-                            "UPDATE cron_jobs SET enabled = 0 WHERE id = ?",
+                            "UPDATE cron_jobs SET enabled = 0, retry_count = 0, retry_at = NULL WHERE id = ?",
                             (r["id"],),
                         )
+                        continue
                     if retry_due:
                         # Same subsumption as the once branch above.
                         due[-1]["retry_count"] = 0

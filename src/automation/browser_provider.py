@@ -746,7 +746,14 @@ class BrowserProvider:
                 return opened
             dedup_key = host_key if (host_key and not path_key) else norm_key
             if dedup_key:
-                self._recent_opened_urls[dedup_key] = time.monotonic()
+                now_ts = time.monotonic()
+                stale_keys = [k for k, ts in self._recent_opened_urls.items() if (now_ts - ts) > 60.0]
+                for k in stale_keys:
+                    self._recent_opened_urls.pop(k, None)
+                self._recent_opened_urls[dedup_key] = now_ts
+                while len(self._recent_opened_urls) > 200:
+                    oldest_key = min(self._recent_opened_urls, key=self._recent_opened_urls.get)
+                    self._recent_opened_urls.pop(oldest_key, None)
             time.sleep(1.0)
             after_tabs = self.list_real_chrome_tabs()
             out: Dict[str, Any] = {

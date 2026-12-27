@@ -40,9 +40,17 @@ _FEMININE_RE = re.compile(
 def _atomic_write(path: str, content: str) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        f.write(content)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
 
 
 def _norm_bullet(s: str) -> str:
@@ -95,7 +103,7 @@ def extract_preferences_and_reasons(text: str) -> Dict[str, Any]:
         m = re.search(pat, raw, re.IGNORECASE)
         if m:
             cand = m.group(1).strip()
-            if cand and cand.lower() not in ("kya", "rose", "rose"):
+            if cand and cand.lower() not in ("kya", "rose"):
                 out["name"] = cand
                 break
 
@@ -373,6 +381,7 @@ class MemoryConsolidatorAgent:
 
     def _apply_extracted_to_identity_and_db(self, data: Dict[str, Any], source: str = "consolidator") -> None:
         paths = self._paths()
+        pending_memories: List[tuple] = []
         with self._lock:
             self.ensure_files()
             try:
@@ -402,18 +411,12 @@ class MemoryConsolidatorAgent:
             work = list(secs.get("What I Do (Work & Stack)") or [])
             for w in data.get("work") or []:
                 work.insert(0, str(w))
-                try:
-                    self.memory_store.save_memory(f"User work/role: {w}", category="identity", importance=5)
-                except Exception:
-                    pass
+                pending_memories.append((f"User work/role: {w}", "identity", 5))
             for wf in data.get("workflows") or []:
                 wf_str = str(wf).strip()
                 if wf_str:
                     work.insert(0, f"Workflow: {wf_str}")
-                    try:
-                        self.memory_store.save_memory(f"User workflow: {wf_str}", category="workflow", importance=5)
-                    except Exception:
-                        pass
+                    pending_memories.append((f"User workflow: {wf_str}", "workflow", 5))
                     if self.intelligence is not None and hasattr(self.intelligence, "user_model"):
                         try:
                             self.intelligence.user_model.upsert_entry(
@@ -438,10 +441,7 @@ class MemoryConsolidatorAgent:
                     bullet = str(lk)
                 if bullet:
                     likes.insert(0, bullet)
-                    try:
-                        self.memory_store.save_memory(f"Likes: {bullet}", category="preference", importance=5)
-                    except Exception:
-                        pass
+                    pending_memories.append((f"Likes: {bullet}", "preference", 5))
                     if self.intelligence is not None and isinstance(lk, dict) and lk.get("what"):
                         try:
                             self.intelligence.user_model.upsert_entry(
@@ -466,10 +466,7 @@ class MemoryConsolidatorAgent:
                     bullet = str(dk)
                 if bullet:
                     dislikes.insert(0, bullet)
-                    try:
-                        self.memory_store.save_memory(f"Dislikes: {bullet}", category="preference", importance=4)
-                    except Exception:
-                        pass
+                    pending_memories.append((f"Dislikes: {bullet}", "preference", 4))
             secs["Dislikes & Reasons (Why)"] = dislikes
 
             focus = list(secs.get("Active Focus") or [])
@@ -478,6 +475,15 @@ class MemoryConsolidatorAgent:
             secs["Active Focus"] = focus
 
             _atomic_write(paths["identity_path"], _render_identity_md(secs))
+
+        # Save memories outside self._lock and without blocking on network embeddings
+        for content, category, importance in pending_memories:
+            try:
+                self.memory_store.save_memory(
+                    content, category=category, importance=importance, use_api_embedding=False
+                )
+            except Exception:
+                pass
 
     def _llm_compress(self, transcript: str, cur_identity: str, cur_memory: str) -> Optional[Dict[str, Any]]:
         if self.orchestrator is None:
@@ -580,6 +586,7 @@ class MemoryConsolidatorAgent:
 
         # Update MEMORY.md (durable facts + compressed rolling session digests)
         paths = self._paths()
+        pending_facts: List[str] = []
         with self._lock:
             mem_secs = _parse_markdown_sections(files["memory"])
             facts = list(mem_secs.get("Durable Facts") or [])
@@ -587,10 +594,7 @@ class MemoryConsolidatorAgent:
                 s_item = str(f_item or "").strip()
                 if s_item:
                     facts.insert(0, s_item)
-                    try:
-                        self.memory_store.save_memory(s_item, category="fact", importance=4)
-                    except Exception:
-                        pass
+                    pending_facts.append(s_item)
             digests = list(mem_secs.get("Recent Session Digests") or [])
             if merged_ext["session_digest"]:
                 digests.insert(0, merged_ext["session_digest"])
@@ -605,6 +609,12 @@ class MemoryConsolidatorAgent:
             self._stats["lastConsolidatedAt"] = int(time.time() * 1000)
             self._stats["lastReason"] = reason
             self._stats["lastSkipped"] = False
+
+        for s_item in pending_facts:
+            try:
+                self.memory_store.save_memory(s_item, category="fact", importance=4, use_api_embedding=False)
+            except Exception:
+                pass
 
         if self.on_change:
             try:

@@ -253,9 +253,12 @@ class EscEscWatcher:
         self._thread.start()
         return True
 
-    def stop(self) -> None:
+    def stop(self, timeout: float = 1.0) -> None:
         self._stop.set()
+        t = self._thread
         self._thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=timeout)
 
     def _run(self) -> None:
         user32 = ctypes.windll.user32  # type: ignore[attr-defined]

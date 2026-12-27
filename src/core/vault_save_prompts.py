@@ -44,11 +44,15 @@ class VaultSavePromptManager:
         self._pending: Dict[str, Dict[str, Any]] = {}
 
     # ------------------------------------------------------------------
-    def _purge_expired_locked(self) -> None:
+    def _purge_expired_locked(self) -> list:
         now = self._clock()
         expired = [pid for pid, p in self._pending.items() if p["expiresAt"] <= now]
         for pid in expired:
             del self._pending[pid]
+        return expired
+
+    def _emit_closed(self, prompt_ids: list) -> None:
+        for pid in prompt_ids:
             self._broadcast({"type": "vault_save_prompt_closed", "promptId": pid})
 
     def submit(self, site_url: str, username: str, password: str) -> Dict[str, Any]:
@@ -64,23 +68,30 @@ class VaultSavePromptManager:
         if match["status"] == "identical":
             return {"ok": True, "prompted": False, "reason": "already-saved"}
 
+        early_result = None
+        expired: list = []
         with self._lock:
-            self._purge_expired_locked()
+            expired = self._purge_expired_locked()
             for pending in self._pending.values():
                 if pending["domain"] == domain and pending["username"].lower() == user.lower():
-                    return {"ok": True, "prompted": False, "reason": "duplicate"}
-            if len(self._pending) >= self._max_pending:
-                return {"ok": True, "prompted": False, "reason": "busy"}
-            prompt_id = secrets.token_urlsafe(16)
-            self._pending[prompt_id] = {
-                "domain": domain,
-                "siteUrl": str(site_url or "").strip()[:300],
-                "username": user,
-                "password": password,
-                "isUpdate": match["status"] == "update",
-                "entryId": match["entryId"],
-                "expiresAt": self._clock() + self._ttl,
-            }
+                    early_result = {"ok": True, "prompted": False, "reason": "duplicate"}
+                    break
+            if early_result is None and len(self._pending) >= self._max_pending:
+                early_result = {"ok": True, "prompted": False, "reason": "busy"}
+            if early_result is None:
+                prompt_id = secrets.token_urlsafe(16)
+                self._pending[prompt_id] = {
+                    "domain": domain,
+                    "siteUrl": str(site_url or "").strip()[:300],
+                    "username": user,
+                    "password": password,
+                    "isUpdate": match["status"] == "update",
+                    "entryId": match["entryId"],
+                    "expiresAt": self._clock() + self._ttl,
+                }
+        self._emit_closed(expired)
+        if early_result is not None:
+            return early_result
         self._broadcast(
             {
                 "type": "vault_save_prompt",
@@ -96,8 +107,10 @@ class VaultSavePromptManager:
 
     def _take(self, prompt_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
-            self._purge_expired_locked()
-            return self._pending.pop(str(prompt_id or ""), None)
+            expired = self._purge_expired_locked()
+            pending = self._pending.pop(str(prompt_id or ""), None)
+        self._emit_closed(expired)
+        return pending
 
     def accept(self, prompt_id: str) -> Dict[str, Any]:
         """Human clicked Save: move the password into the vault."""
@@ -133,5 +146,7 @@ class VaultSavePromptManager:
 
     def pending_count(self) -> int:
         with self._lock:
-            self._purge_expired_locked()
-            return len(self._pending)
+            expired = self._purge_expired_locked()
+            count = len(self._pending)
+        self._emit_closed(expired)
+        return count

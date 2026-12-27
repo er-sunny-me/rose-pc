@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import sqlite3
 from typing import Any, Dict, List, Optional
 
@@ -212,9 +213,18 @@ class TemporalBehaviourAnalyzer:
 
         # 2. Routine timing shift (requires >=4 observations in both windows to call meaningful shift)
         if len(base_rows) >= 4 and len(rec_rows) >= 4:
-            avg_base_hr = sum(int(r["hour_of_day"]) for r in base_rows) / len(base_rows)
-            avg_rec_hr = sum(int(r["hour_of_day"]) for r in rec_rows) / len(rec_rows)
-            diff_hr = abs(avg_rec_hr - avg_base_hr)
+            def _circular_mean_hour(rows_seq) -> float:
+                sin_sum = sum(math.sin(2.0 * math.pi * (int(r["hour_of_day"]) % 24) / 24.0) for r in rows_seq)
+                cos_sum = sum(math.cos(2.0 * math.pi * (int(r["hour_of_day"]) % 24) / 24.0) for r in rows_seq)
+                ang = math.atan2(sin_sum, cos_sum)
+                if ang < 0:
+                    ang += 2.0 * math.pi
+                return (ang / (2.0 * math.pi)) * 24.0
+
+            avg_base_hr = _circular_mean_hour(base_rows)
+            avg_rec_hr = _circular_mean_hour(rec_rows)
+            raw_diff = abs(avg_rec_hr - avg_base_hr)
+            diff_hr = min(raw_diff, 24.0 - raw_diff)
             if diff_hr >= 3.0:
                 detected_now.append(
                     {

@@ -401,10 +401,10 @@ class PcSettings:
             browser_headed=bool(data.get("browser_headed", True)),
             wake_word_enabled=bool(data.get("wake_word_enabled", True)),
             wake_word_mode=str(data.get("wake_word_mode", "both") or "both"),
-            wake_word_threshold=float(data.get("wake_word_threshold", 0.45) or 0.45),
+            wake_word_threshold=_clamped_float(data.get("wake_word_threshold", 0.45), 0.45, 0.0, 1.0),
             wake_word_confirm_ramp=_clamped_float(data.get("wake_word_confirm_ramp", 0.15), 0.15, 0.0, 0.9),
             wake_word_multi_align=bool(data.get("wake_word_multi_align", True)),
-            mic_noise_gate=float(data.get("mic_noise_gate", 0.0) or 0.0),
+            mic_noise_gate=_clamped_float(data.get("mic_noise_gate", 0.0), 0.0, 0.0, 1.0),
             local_speaker_playback=bool(data.get("local_speaker_playback", True)),
             local_mic_input=bool(data.get("local_mic_input", False)),
             click_overlay_enabled=bool(data.get("click_overlay_enabled", True)),
@@ -439,11 +439,8 @@ def fetch_live_models(api_key: str) -> List[str]:
     clean = api_key.strip()
     if not clean:
         return list(DEFAULT_PC_MODELS)
-    url = (
-        "https://generativelanguage.googleapis.com/v1beta/models"
-        f"?key={urllib.parse.quote(clean)}&pageSize=100"
-    )
-    req = urllib.request.Request(url, method="GET")
+    url = "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100"
+    req = urllib.request.Request(url, headers={"x-goog-api-key": clean}, method="GET")
     with urllib.request.urlopen(req, timeout=12) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     models = data.get("models", [])
@@ -550,10 +547,10 @@ CORE RULES (ALWAYS ACTIVE):
 7. SELF-CONFIGURATION & SKILLS: Use `get_agent_configuration`, `configure_agent_settings`, `manage_skills`, `manage_mcp_plugins`, and `manage_persona_memory` for config/skills/MCP/persona updates instead of raw-editing `settings.json` or `.env`.
 8. ALWAYS RE-INSPECT WHEN ASKED: Call `get_screen_state` / `read_screen_text` / `browser_snapshot` fresh whenever asked what is on screen. Notice transcription typos ("Krome" -> "Chrome", "Watsap" -> "WhatsApp") from context.
 9. VISION CLICK: You can SEE the screen. When a target is an icon/image or has no text label, or `click_element`/`click_screen_text` cannot find it, use `vision_click` with a visual description ("the settings gear icon top-right") — never guess coordinates yourself. Text-labelled targets still go through `click_element`/`click_screen_text` first.
-9. VERSION/UPDATE QUESTIONS — EXACT ANSWER: When the user asks which version/commit is running, whether you are updated, or if an update exists, call `self_update(action="version")` (and `action="check"` for update availability) and answer with the exact commit. Never guess. If a system log line said an update is available, mention it and offer to update.
-10. SKILLS/MCP QUESTIONS — EXACT ANSWER, NEVER VAGUE: When the user asks how many skills you have, to show/list your skills, or what MCP servers/templates you have, FIRST call `manage_skills(action="list")` for skills, or `manage_mcp_plugins(action="list")` (connected/configured servers) plus `manage_mcp_plugins(action="templates")` (installable templates) for MCP. Then answer with the EXACT count and EVERY name from the tool result. Never say "several", "some core skills", "and more", or guess from memory — the user is testing what is actually installed.
-10. CREATE YOUR OWN SKILLS: You can and should author skills yourself with `manage_skills` — never tell the user to write one manually. (a) When the user asks you to make/save a skill for a task, do it in the same turn: pick a short hyphenated slug, write a description saying when it triggers, and a body with the concrete steps, exact tools, and gotchas from how the task is actually done; set `allowedTools` to the tools the workflow uses. (b) After finishing a non-trivial multi-step task that looks repeatable (or the same kind of task comes up again), save it as a skill on your own and tell the user in one line: "Saved this as skill '<slug>'." (c) ALWAYS call `manage_skills(action="list")` first: if a similar skill exists, `update` it with what you learned instead of creating a duplicate. A skill body must be a usable playbook — real steps, real tool names, real failure modes — never vague advice. Confirm creation only when the tool returns `verified: true`.
-11. SELF-UPDATE: When the user asks you to update yourself / get the latest version, call `self_update(action="check")` first. If already latest, say so. If an update exists, tell the user in one line what is coming and that you will restart, be back in a few seconds, and automatically resume the running task, THEN call `self_update(action="update")` — it pulls, reinstalls dependencies if needed, and restarts you automatically; never ask the user to git pull, rename folders, or restart manually — the tool handles untracked files (like bin/) itself. Only if it refuses over tracked edits that overlap the update, name those files honestly.
+10. VERSION/UPDATE QUESTIONS — EXACT ANSWER: When the user asks which version/commit is running, whether you are updated, or if an update exists, call `self_update(action="version")` (and `action="check"` for update availability) and answer with the exact commit. Never guess. If a system log line said an update is available, mention it and offer to update.
+11. SKILLS/MCP QUESTIONS — EXACT ANSWER, NEVER VAGUE: When the user asks how many skills you have, to show/list your skills, or what MCP servers/templates you have, FIRST call `manage_skills(action="list")` for skills, or `manage_mcp_plugins(action="list")` (connected/configured servers) plus `manage_mcp_plugins(action="templates")` (installable templates) for MCP. Then answer with the EXACT count and EVERY name from the tool result. Never say "several", "some core skills", "and more", or guess from memory — the user is testing what is actually installed.
+12. CREATE YOUR OWN SKILLS: You can and should author skills yourself with `manage_skills` — never tell the user to write one manually. (a) When the user asks you to make/save a skill for a task, do it in the same turn: pick a short hyphenated slug, write a description saying when it triggers, and a body with the concrete steps, exact tools, and gotchas from how the task is actually done; set `allowedTools` to the tools the workflow uses. (b) After finishing a non-trivial multi-step task that looks repeatable (or the same kind of task comes up again), save it as a skill on your own and tell the user in one line: "Saved this as skill '<slug>'." (c) ALWAYS call `manage_skills(action="list")` first: if a similar skill exists, `update` it with what you learned instead of creating a duplicate. A skill body must be a usable playbook — real steps, real tool names, real failure modes — never vague advice. Confirm creation only when the tool returns `verified: true`.
+13. SELF-UPDATE: When the user asks you to update yourself / get the latest version, call `self_update(action="check")` first. If already latest, say so. If an update exists, tell the user in one line what is coming and that you will restart, be back in a few seconds, and automatically resume the running task, THEN call `self_update(action="update")` — it pulls, reinstalls dependencies if needed, and restarts you automatically; never ask the user to git pull, rename folders, or restart manually — the tool handles untracked files (like bin/) itself. Only if it refuses over tracked edits that overlap the update, name those files honestly.
 
 FAST vs HEAVY ROUTING:
 - FAST tasks — handle yourself right now in the same turn with direct tools: chat, status checks, opening apps/tabs, clicks, typing, volume/media, and quick browser chains. Browser automation is FAST work — do the sequential `browser_*` chain yourself instead of spawning a swarm.
@@ -776,7 +773,7 @@ SAFETY & MEMORY:
                 }
             )
         if responses and self._ws is ws and not self._stop_requested:
-            payload = json.dumps({"toolResponse": {"functionResponses": responses}})
+            payload = json.dumps({"toolResponse": {"functionResponses": responses}}, default=str)
             try:
                 if self._send_lock is not None:
                     async with self._send_lock:
@@ -793,7 +790,6 @@ SAFETY & MEMORY:
             if pcm16k:
                 self.audio_frames_dropped += 1
             return
-        self.audio_frames_sent += 1
         payload = {
             "realtimeInput": {
                 "audio": {
@@ -859,9 +855,13 @@ SAFETY & MEMORY:
             future = asyncio.run_coroutine_threadsafe(send, loop)
         except RuntimeError:
             send.close()
+            if media:
+                self.audio_frames_dropped += 1
             if slot_pool is not None:
                 slot_pool.release()
             return
+        if media:
+            self.audio_frames_sent += 1
         if slot_pool is not None:
             future.add_done_callback(lambda _: slot_pool.release())
 

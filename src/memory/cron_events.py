@@ -79,7 +79,8 @@ _TRIGGER_SUCCESS_OUTCOMES = frozenset(
 def classify_trigger_outcome(outcome: str) -> bool:
     """Whether a recorded trigger outcome counts as a success.
 
-    True only for the known success labels above. Anything else —
+    True only for the known success labels above (plus ``"Submitted to <provider>"``
+    for configured text providers). Anything else —
     ``"Macro failed (...)"``, ``"Action failed"``,
     ``"Submission failed"``, an empty string, or a label a future
     run adds without updating this set — is False: fail-closed, so
@@ -91,12 +92,23 @@ def classify_trigger_outcome(outcome: str) -> bool:
 
     Note on semantics: ``ok=True`` means the trigger was handed off
     successfully — the toast was shown, the macro ran, the action
-    ran, or the prompt reached the live session / Mercury. For the
-    live-session and Mercury branches it does NOT mean the agent
+    ran, or the prompt reached the live session / text provider. For the
+    live-session and text-provider branches it does NOT mean the agent
     later did the task: that delivery is asynchronous and its own
     outcome is not tracked here.
     """
-    return outcome in _TRIGGER_SUCCESS_OUTCOMES
+    if outcome in _TRIGGER_SUCCESS_OUTCOMES:
+        return True
+    if isinstance(outcome, str) and outcome.startswith("Submitted to "):
+        target = outcome[len("Submitted to "):]
+        try:
+            from src.intelligence.text_providers import TEXT_PROVIDER_PRESETS
+            allowed = {p.label for p in TEXT_PROVIDER_PRESETS.values()} | {p.id for p in TEXT_PROVIDER_PRESETS.values()}
+        except Exception:
+            allowed = set()
+        allowed.update({"Mercury", "mercury"})
+        return target in allowed
+    return False
 
 
 def job_event_payload(job: Dict[str, Any], **extra: Any) -> Dict[str, Any]:

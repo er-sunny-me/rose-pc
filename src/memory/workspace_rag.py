@@ -58,7 +58,11 @@ _TEXT_EXTS = frozenset({
 _MAX_FILE_BYTES = 512 * 1024
 _CHUNK_LINES = 45
 _CHUNK_OVERLAP = 10
-_SENSITIVE_FILENAMES = frozenset({".env", "settings.json", "id_rsa", "id_ed25519", "secrets.json"})
+_SENSITIVE_FILENAMES = frozenset({
+    ".env", "settings.json", "id_rsa", "id_ed25519", "id_dsa", "id_ecdsa",
+    "secrets.json", "credentials.json", "service-account.json", ".netrc",
+    "dashboard_chat.json",
+})
 _SYMBOL_RE = re.compile(r"^\s*(?:async\s+)?(?:def|class|function|export\s+(?:async\s+)?function|interface|type)\s+([A-Za-z0-9_]+)|^\s*#{1,3}\s+(.+)$")
 
 
@@ -100,7 +104,11 @@ def get_suggested_roots() -> List[Dict[str, str]]:
 
 def _is_sensitive_file(path: str) -> bool:
     base = os.path.basename(path).lower()
-    if base in _SENSITIVE_FILENAMES or base.startswith(".env.") and base != ".env.example":
+    if (
+        base in _SENSITIVE_FILENAMES
+        or base.startswith("approval_")
+        or (base.startswith(".env.") and base != ".env.example")
+    ):
         return True
     if base.endswith((".pem", ".key", ".pfx", ".p12", ".kdbx", ".db", ".sqlite", ".sqlite3")):
         return True
@@ -287,14 +295,30 @@ class WorkspaceRagIndex:
             skipped_files = 0
             removed_files = 0
 
+            norm_target_roots = {os.path.normcase(os.path.abspath(r)) for r in target_roots}
+
+            def _under_target_roots(p: str, stored_root: str) -> bool:
+                if roots is None:
+                    return True
+                if os.path.normcase(os.path.abspath(stored_root)) in norm_target_roots:
+                    return True
+                np = os.path.normcase(os.path.abspath(p))
+                for tr in norm_target_roots:
+                    try:
+                        if os.path.commonpath([np, tr]) == tr:
+                            return True
+                    except ValueError:
+                        pass
+                return False
+
             with self._lock, self._connect() as conn:
                 existing_rows = {
                     r["path"]: (int(r["mtime_ns"]), int(r["size"]), str(r["root"]))
                     for r in conn.execute("SELECT path, mtime_ns, size, root FROM rag_files").fetchall()
                 }
-                # Prune removed files under active roots (or all deleted paths)
-                for old_path in list(existing_rows.keys()):
-                    if old_path not in disk_paths:
+                # Prune removed files strictly under the requested roots
+                for old_path, (_mt, _sz, old_root) in list(existing_rows.items()):
+                    if old_path not in disk_paths and _under_target_roots(old_path, old_root):
                         conn.execute("DELETE FROM rag_chunks WHERE path = ?", (old_path,))
                         conn.execute("DELETE FROM rag_files WHERE path = ?", (old_path,))
                         removed_files += 1

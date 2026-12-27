@@ -218,6 +218,7 @@ class PcCronScheduler:
         self._manual_runs_lock = threading.Lock()
         self._manual_worker: threading.Thread | None = None
         self._manual_worker_lock = threading.Lock()
+        self._worker_stop = threading.Event()
 
     # -- hook events (Run 85; every call is best-effort) ------------
 
@@ -279,11 +280,28 @@ class PcCronScheduler:
                 if self._already_running_skips.get(job_id) == next_run_at:
                     return False
                 self._already_running_skips[job_id] = next_run_at
-                return True
+                should_prune = len(self._already_running_skips) > 64
+            if should_prune:
+                self._prune_already_running_skips()
+            return True
         except TypeError:
             # An unhashable next_run_at (never from the real store):
             # fail open — record the skip rather than hide it.
             return True
+
+    def _prune_already_running_skips(self) -> None:
+        """Drop skip-dedup entries for deleted jobs (best-effort)."""
+        try:
+            lister = getattr(self.store, "list_cron_jobs", None)
+            if lister is None:
+                return
+            live_ids = {j.get("id") for j in (lister(include_disabled=True) or [])}
+            with self._already_running_skips_lock:
+                stale = [jid for jid in self._already_running_skips if jid not in live_ids]
+                for jid in stale:
+                    del self._already_running_skips[jid]
+        except Exception:
+            pass
 
     def _clear_retry(self, job_id: Any) -> None:
         try:
@@ -753,6 +771,8 @@ class PcCronScheduler:
                             "(job id=%s)",
                             job_id,
                         )
+                        with self._already_running_skips_lock:
+                            self._already_running_skips.pop(job_id, None)
                         return {
                             "ok": False,
                             "ran": False,
@@ -1187,7 +1207,7 @@ class PcCronScheduler:
         try:
             lister = getattr(self.store, "list_unfinished_manual_runs", None)
             if lister is not None:
-                now_ms = int(time.time() * 1000)
+                now_ms = int(self._now_fn().timestamp() * 1000)
                 for row in lister() or []:
                     if row.get("status") != "queued":
                         continue
@@ -1281,12 +1301,24 @@ class PcCronScheduler:
     def _ensure_manual_worker(self) -> None:
         """Start the manual-run worker thread if it is not alive."""
         with self._manual_worker_lock:
+            self._worker_stop.clear()
             if self._manual_worker is not None and self._manual_worker.is_alive():
                 return
             self._manual_worker = threading.Thread(
                 target=self._manual_run_worker, daemon=True, name="RosePcCronManualRun"
             )
             self._manual_worker.start()
+
+    def stop_worker(self, timeout: Optional[float] = 2.0) -> None:
+        """Signal the manual-run worker to exit after draining pending work."""
+        self._worker_stop.set()
+        with self._manual_worker_lock:
+            worker = self._manual_worker
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout)
+            if not worker.is_alive():
+                with self._manual_worker_lock:
+                    self._manual_worker = None
 
     def _manual_run_worker(self) -> None:
         """Drain the manual-run queue serially, one job at a time.
@@ -1302,7 +1334,12 @@ class PcCronScheduler:
         recorded as failed and the queue keeps draining.
         """
         while True:
-            run_id, job_id = self._manual_queue.get()
+            try:
+                run_id, job_id = self._manual_queue.get(timeout=0.5)
+            except queue.Empty:
+                if self._worker_stop.is_set():
+                    return
+                continue
             try:
                 self._process_manual_run(run_id, job_id)
             except Exception:
@@ -1399,6 +1436,8 @@ class PcCronScheduler:
         """
         job = self._get_job(job_id)
         if job is None:
+            with self._already_running_skips_lock:
+                self._already_running_skips.pop(job_id, None)
             self._finish_manual_run(
                 run_id, {"ok": False, "ran": False, "reason": "not_found", "jobId": job_id}
             )

@@ -510,15 +510,17 @@ class TestPcMicWakeListening(unittest.TestCase):
         # Still not a live input while idle.
         self.assertFalse(self.b._local_mic_active())
 
-    def test_wake_trigger_without_dashboard_tab_logs_and_keeps_listening(self):
+    def test_native_wake_uses_pc_audio_without_browser_tab(self):
         self._mic_mode()
         self.b._start_wake_listening()
         self.b._ws_clients.clear()
         self.b._on_wake_trigger({"word": "Hey Rose", "score": 0.9})
-        self.assertEqual(self.b.state, "idle")
-        self.assertTrue(
-            any("Could not start session" in t for _, t, _ in self.logs)
-        )
+        self.assertEqual(self.b.state, "connecting")
+        self.assertTrue(self.b._session_pc_audio)
+        self.assertTrue(self._wait_until(lambda: self.b._local_mic_active()))
+        self.assertIsNotNone(self.b.audio_engine._out_stream)
+        self.assertFalse(self.b._pc_wake_active())
+        self.b.stop_session()
         self.assertTrue(self.b._pc_wake_active())
 
     # -- trigger re-checks arming at trigger time (Run 18) --------
