@@ -187,6 +187,7 @@ class PcAudioEngine:
 
         self._running = False
         self._muted = False
+        self._stream_lock = threading.RLock()
         self._in_stream: Optional[sd.InputStream] = None
         self._out_stream: Optional[sd.OutputStream] = None
         self._in_samplerate = self.INPUT_SAMPLE_RATE
@@ -349,17 +350,17 @@ class PcAudioEngine:
         plays while idle — and the mic callback's echo guard keys off
         the speaker queue, which is empty then, so chunks flow freely.
         """
-        if self._running:
-            return
-        self._running = True
-
-        try:
-            self._in_stream, self._in_samplerate, self.active_input_label = self._open_input_stream(
-                input_device
-            )
-        except Exception:
-            self.stop()
-            raise
+        with self._stream_lock:
+            if self._running:
+                return
+            self._running = True
+            try:
+                self._in_stream, self._in_samplerate, self.active_input_label = self._open_input_stream(
+                    input_device
+                )
+            except Exception:
+                self.stop()
+                raise
 
     def start_output(self, output_device: str = "auto") -> None:
         """Open only the speaker stream (no mic).
@@ -370,35 +371,35 @@ class PcAudioEngine:
         the browser mic — two live inputs interleaved. Output-only
         keeps exactly one mic (browser) and one speaker path (local).
         """
-        if self._running:
-            return
-        self._running = True
-        self.flush_playback()
-
-        try:
-            self._out_stream, self._out_samplerate, self.active_output_label = self._open_output_stream(
-                output_device
-            )
-        except Exception:
-            self.stop()
-            raise
+        with self._stream_lock:
+            if self._running:
+                return
+            self._running = True
+            self.flush_playback()
+            try:
+                self._out_stream, self._out_samplerate, self.active_output_label = self._open_output_stream(
+                    output_device
+                )
+            except Exception:
+                self.stop()
+                raise
 
     def start(self, input_device: str = "auto", output_device: str = "auto") -> None:
-        if self._running:
-            return
-        self._running = True
-        self.flush_playback()
-
-        try:
-            self._out_stream, self._out_samplerate, self.active_output_label = self._open_output_stream(
-                output_device
-            )
-            self._in_stream, self._in_samplerate, self.active_input_label = self._open_input_stream(
-                input_device
-            )
-        except Exception:
-            self.stop()
-            raise
+        with self._stream_lock:
+            if self._running:
+                return
+            self._running = True
+            self.flush_playback()
+            try:
+                self._out_stream, self._out_samplerate, self.active_output_label = self._open_output_stream(
+                    output_device
+                )
+                self._in_stream, self._in_samplerate, self.active_input_label = self._open_input_stream(
+                    input_device
+                )
+            except Exception:
+                self.stop()
+                raise
 
     def _mic_callback(self, indata, frames, time_info, status) -> None:
         if not self._running:
@@ -516,24 +517,29 @@ class PcAudioEngine:
             self._out_resampler.reset()
 
     def stop(self) -> None:
-        if not self._running and self._in_stream is None and self._out_stream is None:
-            return
-        self._running = False
-        self.flush_playback()
-        try:
-            if self._in_stream is not None:
-                self._in_stream.stop()
-                self._in_stream.close()
-        except Exception:
-            pass
-        self._in_stream = None
-        self.active_input_label = ""
+        with self._stream_lock:
+            if not self._running and self._in_stream is None and self._out_stream is None:
+                return
+            self._running = False
+            in_stream = self._in_stream
+            out_stream = self._out_stream
+            self._in_stream = None
+            self._out_stream = None
+            self.active_input_label = ""
+            self.active_output_label = ""
+            self.flush_playback()
 
-        try:
-            if self._out_stream is not None:
-                self._out_stream.stop()
-                self._out_stream.close()
-        except Exception:
-            pass
-        self._out_stream = None
-        self.active_output_label = ""
+            for stream in (in_stream, out_stream):
+                if stream is None:
+                    continue
+                try:
+                    stream.abort()
+                except Exception:
+                    try:
+                        stream.stop()
+                    except Exception:
+                        pass
+                try:
+                    stream.close()
+                except Exception:
+                    pass

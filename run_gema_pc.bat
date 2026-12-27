@@ -13,11 +13,8 @@ if not exist ".venv\Scripts\python.exe" (
     .venv\Scripts\python.exe -m pip install --upgrade pip
     .venv\Scripts\python.exe -m pip install -r requirements.txt
 )
-if not exist "web\dist\index.html" (
-    echo Building Rose Web UI...
-    pushd web
-    if not exist "node_modules" call npm install
-    call npm run build
-    popd
+if exist "rust-app\target\release\Rose.exe" (
+    start "" "rust-app\target\release\Rose.exe"
+    exit /b 0
 )
-".venv\Scripts\python.exe" app.py %*
+".venv\Scripts\python.exe" app.py --no-browser %*

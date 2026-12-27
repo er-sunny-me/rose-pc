@@ -524,6 +524,9 @@ class RosePcBackend:
         # was a per-tab flag only — in mic mode Wake OFF lied while
         # the PC mic kept listening.
         self._wake_armed = True
+        self._last_wake_seq = 0
+        self._last_wake_event: Optional[Dict[str, Any]] = None
+        self._pending_wake_greeting: Optional[str] = None
 
         self._lock = threading.RLock()
         # Goal plans started from the dashboard (POST /api/intelligence/
@@ -1652,6 +1655,18 @@ class RosePcBackend:
                 b64 = self.controller.capture_screenshot_base64()
                 if b64:
                     self.live_client.send_video_frame_threadsafe(b64)
+            wake_word = self._pending_wake_greeting
+            self._pending_wake_greeting = None
+            if wake_word:
+                try:
+                    self.live_client.send_text_prompt_threadsafe(
+                        f"[WAKE WORD DETECTED: '{wake_word}'] The user just woke you up by saying '{wake_word}'. "
+                        "Speak FIRST right now with a very short, warm, natural reply (3-6 words) asking how you can help. "
+                        "Match the user's language mode (e.g. 'Haan bolo, kaise madad karoon?' for Hinglish/Auto, "
+                        "or 'Yes, how can I help?' for English). Do not mention this tag."
+                    )
+                except Exception:
+                    pass
 
         def on_audio(pcm24k: bytes):
             if self.state not in ("acting", "speaking"):
@@ -1865,13 +1880,24 @@ class RosePcBackend:
                     kind="system",
                 )
                 return
+            self._last_wake_seq += 1
+            self._last_wake_event = {
+                "seq": self._last_wake_seq,
+                "word": word,
+                "score": round(score, 3),
+                "ts": time.time(),
+            }
             self._append_log("Wake", f"{word} detected ({int(score * 100)}%)", kind="system")
             self._broadcast({"type": "wake_detected", "word": word, "score": score})
             self._dispatch_hook(
                 "wake:detected",
                 {"trigger": word, "source": "pc-mic" if client_id is None else "browser"},
             )
-            res = self.start_session(client_id)
+            allow_pc = client_id is None and self._pick_audio_owner(None) is None
+            self._pending_wake_greeting = word or "Hey Rose"
+            res = self.start_session(client_id, allow_pc_audio=allow_pc)
+            if not res.get("ok"):
+                self._pending_wake_greeting = None
         if not res.get("ok"):
             self._append_log("Wake", f"Could not start session: {res.get('error')}", kind="system")
 
@@ -2521,6 +2547,7 @@ class RosePcBackend:
                 "localSpeakerActive": self._local_speaker_active(),
                 "localMicActive": self._local_mic_active(),
                 "pcWakeActive": self._pc_wake_active(),
+                "lastWakeEvent": self._last_wake_event,
                 "wakeArmed": self._wake_armed_effective(),
                 "inceptionModelId": self.settings.inception_model_id,
                 "liveConnected": self.live_client.is_connected,
@@ -2883,6 +2910,7 @@ class RosePcBackend:
                 "localSpeakerActive": self._local_speaker_active(),
                 "localMicActive": self._local_mic_active(),
                 "pcWakeActive": self._pc_wake_active(),
+                "lastWakeEvent": self._last_wake_event,
                 "wakeArmed": self._wake_armed_effective(),
                 "settings": public_settings(self.settings),
                 "envSources": {
@@ -3593,6 +3621,7 @@ class RosePcBackend:
                 self._set_state("acting", "Stopping after the current operation...")
                 return {"ok": True, "stopping": True}
         self._set_voice_resume(False)
+        self._pending_wake_greeting = None
         self._audio_owner = None
         self._session_pc_audio = False
         self._reset_stream_logs()
@@ -4696,11 +4725,141 @@ def make_http_handler(backend: RosePcBackend):
                         "anthropic/claude-sonnet-4.5", "deepseek/deepseek-chat-v3-0324:free",
                         "qwen/qwen3-coder:free", "google/gemini-2.5-flash",
                     ]
-                    free_ids = [i for i in ids if i.endswith(":free")][:25]
-                    ordered = list(dict.fromkeys([m for m in priority if m in ids] + free_ids + ids[:60]))
+                    free_ids = [i for i in ids if i.endswith(":free")]
+                    ordered = list(dict.fromkeys([m for m in priority if m in ids] + free_ids + ids))
                     if ordered:
                         backend.discovered_openrouter_models = ordered
                     self._send_json(200, {"ok": True, "models": backend.discovered_openrouter_models})
+                except Exception as e:
+                    self._send_json(502, {"ok": False, "error": str(e)})
+                return
+
+            if path == "/api/models/provider":
+                if not isinstance(body, dict):
+                    self._send_json(400, {"ok": False, "error": "Expected a JSON object"})
+                    return
+                provider = str(body.get("provider", "")).strip().lower()
+                raw_key = str(body.get("apiKey", "")).strip()
+                base_url = str(body.get("baseUrl", "")).strip()
+                account_id = str(body.get("accountId", "")).strip()
+                api_fmt = str(body.get("format", "openai")).strip().lower()
+                if provider in ("live", "gemini_live"):
+                    key = backend.settings.api_key if raw_key in ("", SAVED_KEY) else raw_key
+                    if not key:
+                        self._send_json(400, {"ok": False, "error": "Enter Gemini API Key first."})
+                        return
+                    try:
+                        models = fetch_live_models(key)
+                        backend.discovered_models = models
+                        self._send_json(200, {"ok": True, "models": models})
+                    except Exception as e:
+                        self._send_json(502, {"ok": False, "error": str(e)})
+                    return
+                if provider in ("mercury", "inception"):
+                    key = backend.settings.inception_api_key if raw_key in ("", SAVED_KEY) else raw_key
+                    if not key:
+                        self._send_json(400, {"ok": False, "error": "Enter Inception API Key first."})
+                        return
+                    try:
+                        models = fetch_inception_models(key)
+                        backend.discovered_inception_models = models
+                        self._send_json(200, {"ok": True, "models": models})
+                    except Exception as e:
+                        self._send_json(502, {"ok": False, "error": str(e)})
+                    return
+                if provider == "openrouter":
+                    key = backend.settings.openrouter_api_key if raw_key in ("", SAVED_KEY) else raw_key
+                    try:
+                        headers = {"Accept": "application/json"}
+                        if key:
+                            headers["Authorization"] = f"Bearer {key}"
+                        req = urllib.request.Request("https://openrouter.ai/api/v1/models", headers=headers, method="GET")
+                        with urllib.request.urlopen(req, timeout=15) as resp:
+                            raw = json.loads(resp.read().decode("utf-8"))
+                        ids = [str(m.get("id", "")).strip() for m in (raw.get("data") or []) if isinstance(m, dict) and m.get("id")]
+                        priority = [
+                            "openai/gpt-5-mini", "openai/gpt-5", "openai/gpt-5-codex",
+                            "anthropic/claude-sonnet-4.5", "deepseek/deepseek-chat-v3-0324:free",
+                            "qwen/qwen3-coder:free", "google/gemini-2.5-flash",
+                        ]
+                        free_ids = [i for i in ids if i.endswith(":free")]
+                        ordered = list(dict.fromkeys([m for m in priority if m in ids] + free_ids + ids))
+                        if ordered:
+                            backend.discovered_openrouter_models = ordered
+                        self._send_json(200, {"ok": True, "models": backend.discovered_openrouter_models})
+                    except Exception as e:
+                        self._send_json(502, {"ok": False, "error": str(e)})
+                    return
+
+                # Generic OpenAI / Anthropic / Gemini compatible model listing
+                key_map = {
+                    "gemini": (backend.settings.api_key, "https://generativelanguage.googleapis.com/v1beta/openai"),
+                    "nvidia": (backend.settings.nvidia_api_key, "https://integrate.api.nvidia.com/v1"),
+                    "zai": (backend.settings.zai_api_key, "https://api.z.ai/api/paas/v4"),
+                    "cloudflare": (backend.settings.cloudflare_api_key, ""),
+                    "custom": (backend.settings.custom_provider_api_key, backend.settings.custom_provider_base_url),
+                    "opencode": (backend.settings.opencode_api_key, ""),
+                }
+                if provider not in key_map:
+                    self._send_json(400, {"ok": False, "error": f"Auto-fetch not supported for '{provider}'."})
+                    return
+                saved_key, default_base = key_map[provider]
+                key = saved_key if raw_key == SAVED_KEY else (raw_key or saved_key)
+                if provider == "cloudflare":
+                    acct = account_id or getattr(backend.settings, "cloudflare_account_id", "")
+                    if not acct or not key:
+                        self._send_json(400, {"ok": False, "error": "Enter Cloudflare token and Account ID first."})
+                        return
+                    try:
+                        url = f"https://api.cloudflare.com/client/v4/accounts/{urllib.parse.quote(acct, safe='')}/ai/models/search?per_page=100"
+                        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}", "Accept": "application/json"}, method="GET")
+                        with urllib.request.urlopen(req, timeout=15) as resp:
+                            raw = json.loads(resp.read().decode("utf-8"))
+                        ids = [str(m.get("name", "")).strip() for m in (raw.get("result") or []) if isinstance(m, dict) and m.get("name")]
+                        self._send_json(200, {"ok": True, "models": list(dict.fromkeys(ids))})
+                    except Exception as e:
+                        self._send_json(502, {"ok": False, "error": str(e)})
+                    return
+                target_base = (base_url or default_base).rstrip("/")
+                if not target_base:
+                    self._send_json(400, {"ok": False, "error": "Set Base URL first."})
+                    return
+                if provider != "custom" and not key:
+                    self._send_json(400, {"ok": False, "error": f"Enter {provider} API Key first."})
+                    return
+                try:
+                    headers = {"Accept": "application/json"}
+                    if provider == "custom" and api_fmt == "gemini":
+                        url = target_base if target_base.endswith("/models") else (f"{target_base}/models" if "/v1" in target_base else f"{target_base}/v1beta/models")
+                        if key:
+                            headers["x-goog-api-key"] = key
+                    elif provider == "custom" and api_fmt == "anthropic":
+                        url = target_base if target_base.endswith("/models") else (f"{target_base}/models" if target_base.endswith("/v1") else f"{target_base}/v1/models")
+                        headers["anthropic-version"] = "2023-06-01"
+                        if key:
+                            headers["x-api-key"] = key
+                    else:
+                        if target_base.endswith("/chat/completions"):
+                            target_base = target_base[:-len("/chat/completions")]
+                        url = target_base if target_base.endswith("/models") else f"{target_base}/models"
+                        if key:
+                            headers["Authorization"] = f"Bearer {key}"
+                    req = urllib.request.Request(url, headers=headers, method="GET")
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        raw = json.loads(resp.read().decode("utf-8"))
+                    items = raw.get("data") or raw.get("models") or []
+                    ids = []
+                    for m in items:
+                        if isinstance(m, dict):
+                            mid = str(m.get("id") or m.get("name") or "").strip()
+                            if mid.startswith("models/"):
+                                mid = mid[len("models/"):]
+                            if mid:
+                                ids.append(mid)
+                        elif isinstance(m, str) and m.strip():
+                            ids.append(m.strip())
+                    ordered = list(dict.fromkeys(ids))
+                    self._send_json(200, {"ok": True, "models": ordered})
                 except Exception as e:
                     self._send_json(502, {"ok": False, "error": str(e)})
                 return
@@ -4718,7 +4877,11 @@ def make_http_handler(backend: RosePcBackend):
                 return
 
             if path == "/api/session/start":
-                res = backend.start_session(body.get("clientId"))
+                allow_pc_audio = bool(body.get("allowPcAudio", False)) if isinstance(body, dict) else False
+                res = backend.start_session(
+                    body.get("clientId") if isinstance(body, dict) else None,
+                    allow_pc_audio=allow_pc_audio,
+                )
                 self._send_json(200 if res.get("ok") else 400, res)
                 return
 
@@ -5499,15 +5662,16 @@ def make_http_handler(backend: RosePcBackend):
                 self._send_json(404, {"ok": False, "error": "Not found"})
                 return
             if not os.path.isdir(WEB_DIST_DIR):
-                msg = (
-                    b"<h1>Rose Web UI not built yet</h1>"
-                    b"<p>Run <code>npm install && npm run build</code> inside <code>pc_agent/web</code>.</p>"
-                )
-                self.send_response(503)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(msg)))
+                payload = json.dumps({
+                    "ok": True,
+                    "ui": "rust",
+                    "message": "Rose API server running. Web dashboard UI has been removed; use the native Rust desktop app (rust-app/target/release/Rose.exe).",
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(msg)
+                self.wfile.write(payload)
                 return
 
             rel = urllib.parse.unquote(req_path.lstrip("/")) or "index.html"
@@ -5746,7 +5910,7 @@ def main() -> None:
                 print(f"Current folder is {REPO_ROOT}. Pass --replace or quit the old tray instance to use this folder's .env.")
             elif not running_info.get("hasGeminiKey"):
                 print("Note: The running instance has no GEMINI_API_KEY loaded; restart it or pass --replace after editing .env.")
-            if not args.no_browser:
+            if not args.no_browser and os.path.isdir(WEB_DIST_DIR):
                 webbrowser.open(url)
             return
 
@@ -5778,7 +5942,7 @@ def main() -> None:
         except Exception:
             tray = None
 
-    if not args.no_browser:
+    if not args.no_browser and os.path.isdir(WEB_DIST_DIR):
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
     try:
